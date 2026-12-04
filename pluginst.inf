@@ -4,4 +4,4 @@ type=wfx
 file=mobiledevices.wfx
 file64=mobiledevices.wfx64
 defaultdir=MobileDevices
-version=0.9.95
+version=0.9.96

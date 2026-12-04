@@ -2362,6 +2362,7 @@ static void MdLogAt(int level, const char* line)
 	char path[MAX_PATH];
 	DWORD n;
 	FILE* f=NULL;
+	SYSTEMTIME st;
 	if (!line || !line[0] || level>PluginLogLevel())
 		return;
 	n=GetTempPathA(MAX_PATH, path);
@@ -2371,8 +2372,8 @@ static void MdLogAt(int level, const char* line)
 	if (fopen_s(&f, path, cleared ? "a" : "w")!=0 || !f)
 		return;
 	cleared=1;
-	fputs(line, f);
-	fputc('\n', f);
+	GetLocalTime(&st);
+	fprintf(f, "[%02u:%02u:%02u.%03u] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);
 	fclose(f);
 }
 
@@ -4296,14 +4297,26 @@ int AppleMdGetFile(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR localPath, ULONG
 	}
 	afc_file_ref ref=0;
 	if (pAFCFileRefOpen(conn, afcPath, 1, &ref)!=0) {
+		char line[300];
+		_snprintf_s(line, countof(line), _TRUNCATE, "apple get open fail %s", afcPath);
+		MdLog(line);
 		PhoneUnpinAfc(p);
 		return FS_FILE_NOTFOUND;
 	}
 	HANDLE out=CreateFileT((WCHAR*)localPath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
 	if (out==INVALID_HANDLE_VALUE) {
+		char line[160];
+		_snprintf_s(line, countof(line), _TRUNCATE, "apple get local create fail err=%lu", (unsigned long)GetLastError());
+		MdLog(line);
 		SafeAfcFileClose(conn, ref);
 		PhoneUnpinAfc(p);
 		return FS_FILE_WRITEERROR;
+	}
+	{
+		char line[300];
+		_snprintf_s(line, countof(line), _TRUNCATE, "apple get start size=%llu path=%s",
+			(unsigned long long)totalHint, afcPath);
+		MdLog(line);
 	}
 	int xferKind=XferKindOf(p, conn);
 	if (xferKind<=0)
@@ -4384,6 +4397,12 @@ int AppleMdGetFile(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR localPath, ULONG
 	CloseHandle(out);
 	if (result!=FS_FILE_OK)
 		DeleteFileT((WCHAR*)localPath);
+	{
+		char line[300];
+		_snprintf_s(line, countof(line), _TRUNCATE, "apple get end res=%d copied=%llu/%llu path=%s",
+			result, (unsigned long long)totalcopied, (unsigned long long)totalHint, afcPath);
+		MdLog(line);
+	}
 	return result;
 }
 
@@ -4704,6 +4723,12 @@ static int AppleMdPutFileWork(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR local
 	DWORD sizeHigh=0;
 	DWORD sizeLow=GetFileSize(in, &sizeHigh);
 	ULONGLONG totalsize=((ULONGLONG)sizeHigh<<32) | (ULONGLONG)sizeLow;
+	{
+		char line[300];
+		_snprintf_s(line, countof(line), _TRUNCATE, "apple put start overwrite=%d size=%llu path=%s",
+			overwrite ? 1 : 0, (unsigned long long)totalsize, afcPath);
+		MdLog(line);
+	}
 	ULONGLONG totalcopied=0;
 	DWORD lasttime=GetTickCount();
 	char buf[64*1024];
@@ -4749,6 +4774,12 @@ static int AppleMdPutFileWork(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR local
 		__try { pAFCRemovePath(conn, afcPath); } __except(EXCEPTION_EXECUTE_HANDLER) {}
 	}
 	CloseHandle(in);
+	{
+		char line[300];
+		_snprintf_s(line, countof(line), _TRUNCATE, "apple put end res=%d copied=%llu/%llu path=%s",
+			result, (unsigned long long)totalcopied, (unsigned long long)totalsize, afcPath);
+		MdLog(line);
+	}
 	/* appXfer is dropped by AppleMdPutFile. */
 	return result;
 }

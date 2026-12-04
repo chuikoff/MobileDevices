@@ -2783,11 +2783,24 @@ struct DeleteCancelWatch {
 	HANDLE done;
 };
 
+static void WpdStrUtf8(LPCWSTR ws, char* out, int cch)
+{
+	if (!out || cch<=0)
+		return;
+	out[0]=0;
+	if (!ws || !ws[0])
+		return;
+	if (WideCharToMultiByte(CP_UTF8, 0, ws, -1, out, cch-1, NULL, NULL)<=0)
+		out[0]=0;
+	out[cch-1]=0;
+}
+
 static void WpdTraceAt(int level, const char* line)
 {
 	char path[MAX_PATH];
 	DWORD n;
 	FILE* f=NULL;
+	SYSTEMTIME st;
 	if (!line || !line[0] || level>PluginLogLevel())
 		return;
 	n=GetTempPathA(MAX_PATH, path);
@@ -2796,8 +2809,8 @@ static void WpdTraceAt(int level, const char* line)
 	strcat_s(path, "mobiledevices.log");
 	if (fopen_s(&f, path, "a")!=0 || !f)
 		return;
-	fputs(line, f);
-	fputc('\n', f);
+	GetLocalTime(&st);
+	fprintf(f, "[%02u:%02u:%02u.%03u] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);
 	fclose(f);
 }
 
@@ -3375,9 +3388,21 @@ int __stdcall FsGetFileW(WCHAR* RemoteName,WCHAR* LocalName,int CopyFlags,Remote
 	ULONGLONG totalcopied=0;
 	if (ri)
 		totalsize=MakeU64(ri->SizeLow, ri->SizeHigh);
+	{
+		char line[320], rem8[180];
+		WpdStrUtf8(WRemoteName, rem8, sizeof(rem8));
+		_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd get start move=%d size=%llu path=%s",
+			Move ? 1 : 0, (unsigned long long)totalsize, rem8);
+		WpdTrace(line);
+	}
 	int result=FS_FILE_READERROR;
 	IPortableDeviceResources *pResources=NULL;
 	IStream *pStream=NULL;
+	if (FAILED(hr) || !pDeviceContent) {
+		char line[160];
+		_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd get folder fail hr=0x%08lX", (unsigned long)hr);
+		WpdTrace(line);
+	}
 	if (SUCCEEDED(hr) && pDeviceContent) {
 		hr=pDeviceContent->Transfer(&pResources);
 		DWORD driverBuf=32768;
@@ -3512,12 +3537,20 @@ int __stdcall FsGetFileW(WCHAR* RemoteName,WCHAR* LocalName,int CopyFlags,Remote
 					CloseHandle(f);
 					if (result!=FS_FILE_OK)
 						DeleteFileT(LocalName);
-				} else
+				} else {
+					char line[160];
+					_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd get local create fail err=%lu", (unsigned long)GetLastError());
+					WpdTrace(line);
 					result=FS_FILE_WRITEERROR;
+				}
 				free(buf);
 				LockPlugin();
 				TransferEnd(xferDev);
 			}
+		} else {
+			char line[160];
+			_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd get stream fail hr=0x%08lX", (unsigned long)hr);
+			WpdTrace(line);
 		}
 	}
 	SAFE_RELEASE(pStream);
@@ -3534,6 +3567,12 @@ int __stdcall FsGetFileW(WCHAR* RemoteName,WCHAR* LocalName,int CopyFlags,Remote
 			SetWpdLastError(didx, ru ? L"Перемещение" : L"Move", hrd, DecodeWpdHResult(hrd, ru));
 			result=FS_FILE_WRITEERROR;
 		}
+	}
+	{
+		char line[192];
+		_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd get end res=%d copied=%llu/%llu hr=0x%08lX",
+			result, (unsigned long long)totalcopied, (unsigned long long)totalsize, (unsigned long)hr);
+		WpdTrace(line);
 	}
 	if (pItemStorageID)
 		CoTaskMemFree(pItemStorageID);
@@ -3702,18 +3741,42 @@ int __stdcall FsPutFileW(WCHAR* LocalName,WCHAR* RemoteName,int CopyFlags)
 		LPWSTR pStorageID=NULL;
 		LPWSTR pItemStorageID=NULL;
 		HRESULT hr = GetFolderIDFromPathName(WRemoteName,&pEnumObjectIDs,&pProperties,&pDeviceContent,&pStorageID);
+		if (FAILED(hr)) {
+			char line[320], rem8[180];
+			WpdStrUtf8(WRemoteName, rem8, sizeof(rem8));
+			_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put folder fail hr=0x%08lX dir=%s", (unsigned long)hr, rem8);
+			WpdTrace(line);
+		}
 		if (SUCCEEDED(hr)) {
 			// Make sure that there isn't already a file with that name!
 			int i=NameExistsInEnum(pEnumObjectIDs,p,pProperties,&pItemStorageID);
+			{
+				char line[320], name8[160];
+				WpdStrUtf8(p, name8, sizeof(name8));
+				_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put start overwrite=%d move=%d exists=%d name=%s",
+					OverWrite ? 1 : 0, Move ? 1 : 0, i, name8);
+				WpdTrace(line);
+			}
 			WCHAR partName[wdirtypemax];
 			partName[0]=0;
 			if (i==1 && OverWrite) {
 				swprintf_s(partName, countof(partName), L"%s.part", p);
+				{
+					char line[320], name8[160], old8[64];
+					WpdStrUtf8(p, name8, sizeof(name8));
+					WpdStrUtf8(pItemStorageID, old8, sizeof(old8));
+					_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put overwrite start name=%s oldId=%s", name8, old8);
+					WpdTrace(line);
+				}
 				LPWSTR pPartStorageID=NULL;
 				if (pEnumObjectIDs) {
 					pEnumObjectIDs->Reset();
 					if (NameExistsInEnum(pEnumObjectIDs, partName, pProperties, &pPartStorageID) && pPartStorageID) {
-						WpdDeleteObject(pDeviceContent, pPartStorageID);
+						HRESULT hrOldPart=WpdDeleteObject(pDeviceContent, pPartStorageID);
+						char line[256], part8[128];
+						WpdStrUtf8(partName, part8, sizeof(part8));
+						_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put stale part del hr=0x%08lX name=%s", (unsigned long)hrOldPart, part8);
+						WpdTrace(line);
 						CoTaskMemFree(pPartStorageID);
 					}
 				}
@@ -3727,6 +3790,9 @@ int __stdcall FsPutFileW(WCHAR* LocalName,WCHAR* RemoteName,int CopyFlags)
 			else {
 				HANDLE f=CreateFileT(LocalName,GENERIC_READ,FILE_SHARE_READ | FILE_SHARE_WRITE,NULL,OPEN_EXISTING,0,NULL);
 				if (f==INVALID_HANDLE_VALUE) {
+					char line[160];
+					_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put local open fail err=%lu", (unsigned long)GetLastError());
+					WpdTrace(line);
 					result=FS_FILE_READERROR;
 				} else {
 					BOOL isOverwrite=(i==1 && partName[0]!=0);
@@ -3770,7 +3836,7 @@ int __stdcall FsPutFileW(WCHAR* LocalName,WCHAR* RemoteName,int CopyFlags)
 							if (LocalTime==2) {
 								SYSTEMTIME systime1;
 								FileTimeToSystemTime(&filetime,&systime1);
-								TzSpecificLocalTimeToSystemTime(NULL,&systime1,&systime);
+								SystemTimeToTzSpecificLocalTime(NULL,&systime1,&systime);
 							} else if (LocalTime==1) {
 								FILETIME ftime;
 								FileTimeToLocalFileTime(&filetime,&ftime);
@@ -3884,22 +3950,63 @@ int __stdcall FsPutFileW(WCHAR* LocalName,WCHAR* RemoteName,int CopyFlags)
 									LockPlugin();
 									TransferEnd(xferDev);
 								}
-								if (result==FS_FILE_OK && !SUCCEEDED(pStream->Commit(STGC_DEFAULT)))
-									result=FS_FILE_WRITEERROR;
+								if (result==FS_FILE_OK) {
+									HRESULT hrCommit=pStream->Commit(STGC_DEFAULT);
+									if (FAILED(hrCommit)) {
+										hr=hrCommit;
+										result=FS_FILE_WRITEERROR;
+										char line[256], name8[128];
+										WpdStrUtf8(uploadName, name8, sizeof(name8));
+										_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put commit fail hr=0x%08lX copied=%llu/%llu name=%s",
+											(unsigned long)hrCommit, (unsigned long long)totalcopied, (unsigned long long)totalsize, name8);
+										WpdTrace(line);
+									} else if (isOverwrite) {
+										char line[256], name8[128];
+										WpdStrUtf8(uploadName, name8, sizeof(name8));
+										_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put commit ok copied=%llu/%llu name=%s",
+											(unsigned long long)totalcopied, (unsigned long long)totalsize, name8);
+										WpdTrace(line);
+									}
+								} else if (result!=FS_FILE_USERABORT) {
+									char line[256], name8[128];
+									WpdStrUtf8(uploadName, name8, sizeof(name8));
+									_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put xfer fail res=%d hr=0x%08lX copied=%llu/%llu name=%s",
+										result, (unsigned long)hr, (unsigned long long)totalcopied, (unsigned long long)totalsize, name8);
+									WpdTrace(line);
+								}
 								if (result!=FS_FILE_OK && result!=FS_FILE_USERABORT) {
 									BOOL ru=(GetPluginUiLanguage()==1);
 									SetWpdLastError(xferDev, ru ? L"Загрузка файла" : L"Upload", (DWORD)hr, DecodeWpdHResult(hr, ru));
 								}
 								IPortableDeviceDataStream* pResultingStream=NULL;
 								LPWSTR NewId=NULL;
-								if (pStream && SUCCEEDED(pStream->QueryInterface(IID_IPortableDeviceDataStream,(void**)&pResultingStream)) && pResultingStream) {
-									pResultingStream->GetObjectID(&NewId);
-									SAFE_RELEASE(pResultingStream);
+								if (pStream) {
+									HRESULT hrQi=pStream->QueryInterface(IID_IPortableDeviceDataStream,(void**)&pResultingStream);
+									HRESULT hrId=E_FAIL;
+									if (SUCCEEDED(hrQi) && pResultingStream) {
+										hrId=pResultingStream->GetObjectID(&NewId);
+										SAFE_RELEASE(pResultingStream);
+									}
+									if (result==FS_FILE_OK && (!NewId || FAILED(hrId))) {
+										char line[192];
+										_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put getObjectID fail qi=0x%08lX idhr=0x%08lX hasId=%d",
+											(unsigned long)hrQi, (unsigned long)hrId, NewId ? 1 : 0);
+										WpdTrace(line);
+									} else if (isOverwrite && NewId) {
+										char line[192], id8[64];
+										WpdStrUtf8(NewId, id8, sizeof(id8));
+										_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put newId=%s", id8);
+										WpdTrace(line);
+									}
 								}
 								if (result!=FS_FILE_OK) {
 									SAFE_RELEASE(pStream);
 									if (NewId) {
-										WpdDeleteObject(pDeviceContent, NewId);
+										HRESULT hrClean=WpdDeleteObject(pDeviceContent, NewId);
+										char line[192], id8[64];
+										WpdStrUtf8(NewId, id8, sizeof(id8));
+										_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put cleanup part hr=0x%08lX id=%s", (unsigned long)hrClean, id8);
+										WpdTrace(line);
 										CoTaskMemFree(NewId);
 										NewId=NULL;
 									}
@@ -4065,23 +4172,84 @@ int __stdcall FsPutFileW(WCHAR* LocalName,WCHAR* RemoteName,int CopyFlags)
 								if (result==FS_FILE_OK && isOverwrite) {
 									HRESULT hrDel=pItemStorageID ? WpdDeleteObject(pDeviceContent, pItemStorageID) : E_FAIL;
 									if (hrDel==S_OK && NewId) {
+										BOOL renamed=FALSE;
 										IPortableDeviceProperties* pProps=NULL;
-										if (SUCCEEDED(pDeviceContent->Properties(&pProps)) && pProps) {
+										HRESULT hrProps=pDeviceContent->Properties(&pProps);
+										if (SUCCEEDED(hrProps) && pProps) {
 											IPortableDeviceValues* pRen=NULL;
 											if (SUCCEEDED(CoCreateInstance(CLSID_PortableDeviceValues, NULL, CLSCTX_INPROC_SERVER, IID_IPortableDeviceValues, (void**)&pRen))) {
+												IPortableDeviceValues* pRenRes=NULL;
 												pRen->SetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, p);
 												pRen->SetStringValue(WPD_OBJECT_NAME, p);
-												if (FAILED(pProps->SetValues(NewId, pRen, NULL))) {
-													pRen->Clear();
-													pRen->SetStringValue(WPD_OBJECT_NAME, p);
-													pProps->SetValues(NewId, pRen, NULL);
+												HRESULT hrRen1=pProps->SetValues(NewId, pRen, &pRenRes);
+												if (hrRen1==S_OK) {
+													renamed=TRUE;
+													SAFE_RELEASE(pRenRes);
+												} else {
+													HRESULT hrOrig=E_FAIL, hrName=E_FAIL;
+													if (pRenRes) {
+														pRenRes->GetErrorValue(WPD_OBJECT_ORIGINAL_FILE_NAME, &hrOrig);
+														pRenRes->GetErrorValue(WPD_OBJECT_NAME, &hrName);
+														SAFE_RELEASE(pRenRes);
+													}
+													char line[256], id8[64];
+													WpdStrUtf8(NewId, id8, sizeof(id8));
+													_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put rename1 hr=0x%08lX orig=0x%08lX name=0x%08lX id=%s",
+														(unsigned long)hrRen1, (unsigned long)hrOrig, (unsigned long)hrName, id8);
+													WpdTrace(line);
+													if (hrRen1==S_FALSE && SUCCEEDED(hrOrig)) {
+														renamed=TRUE;
+													} else {
+														pRen->Clear();
+														pRen->SetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, p);
+														HRESULT hrRen2=pProps->SetValues(NewId, pRen, &pRenRes);
+														SAFE_RELEASE(pRenRes);
+														if (hrRen2==S_OK) {
+															renamed=TRUE;
+														} else {
+															pRen->Clear();
+															pRen->SetStringValue(WPD_OBJECT_NAME, p);
+															HRESULT hrRen3=pProps->SetValues(NewId, pRen, &pRenRes);
+															SAFE_RELEASE(pRenRes);
+															if (hrRen3==S_OK) {
+																renamed=TRUE;
+															} else {
+																_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put rename2 origHr=0x%08lX nameHr=0x%08lX id=%s",
+																	(unsigned long)hrRen2, (unsigned long)hrRen3, id8);
+																WpdTrace(line);
+															}
+														}
+													}
 												}
 												SAFE_RELEASE(pRen);
 											}
 											SAFE_RELEASE(pProps);
+										} else {
+											char line[192], id8[64];
+											WpdStrUtf8(NewId, id8, sizeof(id8));
+											_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put props fail hr=0x%08lX id=%s", (unsigned long)hrProps, id8);
+											WpdTrace(line);
+										}
+										if (renamed) {
+											char line[256], name8[128], id8[64];
+											WpdStrUtf8(p, name8, sizeof(name8));
+											WpdStrUtf8(NewId, id8, sizeof(id8));
+											_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put rename ok name=%s id=%s", name8, id8);
+											WpdTrace(line);
+										} else {
+											result=FS_FILE_WRITEERROR;
 										}
 										RemoveFullPathFromCache(RemoteName);
-									} else if (hrDel!=S_OK) {
+									} else {
+										char line[192];
+										_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put overwrite fail hrDel=0x%08lX hasNewId=%d",
+											(unsigned long)hrDel, NewId ? 1 : 0);
+										WpdTrace(line);
+										if (hrDel!=S_OK && NewId) {
+											HRESULT hrClean=WpdDeleteObject(pDeviceContent, NewId);
+											_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put overwrite cleanup part hr=0x%08lX", (unsigned long)hrClean);
+											WpdTrace(line);
+										}
 										result=FS_FILE_WRITEERROR;
 									}
 								}
@@ -4121,6 +4289,11 @@ int __stdcall FsPutFileW(WCHAR* LocalName,WCHAR* RemoteName,int CopyFlags)
 								}
 */
 							} else {
+								char line[256], name8[128];
+								WpdStrUtf8(uploadName, name8, sizeof(name8));
+								_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put create fail hr=0x%08lX size=%llu name=%s",
+									(unsigned long)hr, (unsigned long long)totalsize, name8);
+								WpdTrace(line);
 								SAFE_RELEASE(pStream);
 								result=FS_FILE_WRITEERROR;
 							}
@@ -4146,6 +4319,12 @@ int __stdcall FsPutFileW(WCHAR* LocalName,WCHAR* RemoteName,int CopyFlags)
 		}
 	}
 	UnlockPlugin();
+	{
+		char line[192];
+		_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put end res=%d copied=%llu/%llu",
+			result, (unsigned long long)totalcopied, (unsigned long long)totalsize);
+		WpdTrace(line);
+	}
 	if (result==FS_FILE_OK && Move)
 		DeleteFileT(WLocalName);
 	return result;
