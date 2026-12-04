@@ -15,20 +15,20 @@
 
 **Mobile Devices** — плагин файловой системы (WFX) для [Total Commander](https://www.ghisler.com/) для **Android** и **iPhone**. В Сетевом окружении TC он называется **Mobile Devices**.
 
-Каталоги читаются **намного быстрее**, чем через стандартный MTP Windows или Проводник: пакетное чтение свойств, без повторного подключения на каждый переход. Копирование идёт в фоне (F5/F6), без типичных зависаний MTP.
+Каталоги читаются намного быстрее, чем через стандартный MTP Windows или Проводник: пакетное чтение свойств, без повторного подключения на каждый переход. Копирование идёт в фоне (F5/F6), без типичных зависаний MTP.
 
-На **iPhone** плагин умеет работать с файлами напрямую: фото, документы приложений с File Sharing, копирование и удаление. Драйверы **не из iTunes** — нужен **Apple Devices из Microsoft Store**.
+На iPhone плагин умеет работать с файлами напрямую: фото, документы приложений с File Sharing, копирование и удаление. Драйверы не из iTunes — нужен Apple Devices из Microsoft Store.
 
 ### Возможности
 
-1. Чтение каталогов **намного быстрее стандартного MTP** (пакетные свойства WPD, без паузы около 20 секунд).
-2. Копирование файлов **быстрее обычного MTP** в Проводнике: фон, отмена (Esc), сессия не рвётся на каждый каталог.
-3. Полный доступ к **Android** по MTP: просмотр, копирование, перенос, удаление, переименование, создание папок.
-4. Управление файлами на **iPhone / iPad**.
-5. **Фото на iPhone** по альбомам (Все фото, Избранное, Селфи и др., с эскизами). Удаление навсегда стирает файл (минуя «Недавно удалённые»).
-6. **Applications** на iPhone — только приложения с доступом File Sharing / Файлы.
+1. Чтение каталогов намного быстрее стандартного MTP (пакетные свойства WPD, без паузы около 20 секунд).
+2. Копирование файлов быстрее обычного MTP в Проводнике: фон, отмена (Esc), сессия не рвётся на каждый каталог.
+3. Полный доступ к Android по MTP: просмотр, копирование, перенос, удаление, переименование, создание папок.
+4. Управление файлами на iPhone / iPad.
+5. Фото на iPhone по альбомам (Все фото, Избранное, Селфи и др., с эскизами). Удаление навсегда стирает файл (минуя «Недавно удалённые»).
+6. Applications на iPhone — только приложения с доступом File Sharing / Файлы.
 7. Копирование и удаление файлов документов этих приложений.
-8. Папка **Logs** на iPhone (crash-логи). Старый путь Panic Logs тоже открывается.
+8. Папка Logs на iPhone (crash-логи). Старый путь Panic Logs тоже открывается.
 9. Карточка устройства и диагностика соединения (Alt+Enter, `quote info`, `quote diagnose`):
    - статус `MobileDevice.dll` (путь, версия, подсказка об установке из Microsoft Store при отсутствии);
    - состояние доверия / сопряжения (paired / не сопряжён с подсказкой «Доверять»);
@@ -41,9 +41,9 @@
 
 ### Требования
 
-- Total Commander **32- или 64-бит**: в архиве `mobiledevices.wfx` (32-bit) и `mobiledevices.wfx64` (64-bit). Для iPhone нужен 64-битный Total Commander.
+- Total Commander 32- или 64-бит: в архиве `mobiledevices.wfx` (32-bit) и `mobiledevices.wfx64` (64-bit). Для iPhone нужен 64-битный Total Commander.
 - Windows 11 (протестировано). Windows Vista и новее с WPD.
-- Для iPhone: **Apple Devices из Microsoft Store**, не iTunes.
+- Для iPhone: Apple Devices из Microsoft Store, не iTunes.
 
 ### Установка
 
@@ -83,20 +83,20 @@ LogLevel=0
 
 **Mobile Devices** is a **Total Commander file system (WFX)** plugin for **Android** and **iPhone**. In TC's Network Neighborhood it appears as **Mobile Devices**.
 
-Folders load **much faster** than through standard Windows MTP or Explorer: bulk property reads, no reconnect on every folder change. Copying runs in the background (F5/F6), without the usual MTP freezes.
+Folders load much faster than through standard Windows MTP or Explorer: bulk property reads, no reconnect on every folder change. Copying runs in the background (F5/F6), without the usual MTP freezes.
 
-On **iPhone** the plugin works with files directly: photos, documents of apps with File Sharing, copy and delete. Drivers are **not from iTunes** — install **Apple Devices from the Microsoft Store**.
+On iPhone the plugin works with files directly: photos, documents of apps with File Sharing, copy and delete. Drivers are not from iTunes — install Apple Devices from the Microsoft Store.
 
 ### Features
 
-1. **Directory listing much faster than standard MTP** (bulk WPD properties, no ~20-second stalls).
-2. **File copy faster than typical Explorer MTP**: background transfers, cancel (Esc), session kept across folders.
-3. Full **Android** MTP access: browse, copy, move, delete, rename, create folders.
-4. **Manage files on iPhone / iPad**.
-5. **iPhone Photos** by albums (All Photos, Favorites, Selfies, etc., with thumbnails). Deletion permanently removes the file (bypasses "Recently Deleted").
-6. **Applications** — only apps with iOS File Sharing / Files access.
+1. Directory listing much faster than standard MTP (bulk WPD properties, no ~20-second stalls).
+2. File copy faster than typical Explorer MTP: background transfers, cancel (Esc), session kept across folders.
+3. Full Android MTP access: browse, copy, move, delete, rename, create folders.
+4. Manage files on iPhone / iPad.
+5. iPhone Photos by albums (All Photos, Favorites, Selfies, etc., with thumbnails). Deletion permanently removes the file (bypasses "Recently Deleted").
+6. Applications — only apps with iOS File Sharing / Files access.
 7. Copy and delete those apps' document files.
-8. **Logs** folder on iPhone (crash logs). The legacy Panic Logs path remains supported.
+8. Logs folder on iPhone (crash logs). The legacy Panic Logs path remains supported.
 9. Device card and connection diagnostics (Alt+Enter, `quote info`, `quote diagnose`):
    - `MobileDevice.dll` status (path, version, store install hint);
    - pairing / trust state and screen unlock fact;
@@ -108,9 +108,9 @@ On **iPhone** the plugin works with files directly: photos, documents of apps wi
 
 ### Requirements
 
-- **32- or 64-bit** Total Commander: the archive contains `mobiledevices.wfx` (32-bit) and `mobiledevices.wfx64` (64-bit). iPhone needs 64-bit Total Commander.
+- 32- or 64-bit Total Commander: the archive contains `mobiledevices.wfx` (32-bit) and `mobiledevices.wfx64` (64-bit). iPhone needs 64-bit Total Commander.
 - Windows 11 (tested). Windows Vista or later with WPD.
-- iPhone: **Apple Devices from the Microsoft Store**, not iTunes.
+- iPhone: Apple Devices from the Microsoft Store, not iTunes.
 
 ### Install
 
