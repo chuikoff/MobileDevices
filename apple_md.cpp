@@ -197,7 +197,9 @@ static HANDLE g_loopThread=NULL;
 static HANDLE g_loopReady=NULL;
 static volatile LONG g_loopStop=0;
 static CRITICAL_SECTION g_appleCs;
-static BOOL g_appleCsInit=FALSE;
+static volatile LONG g_appleCsInit=FALSE;
+static volatile LONG g_appleUsers=0;
+static __declspec(thread) int t_appleHeld=0;
 static CRITICAL_SECTION g_afcIoCs;
 static volatile LONG g_afcIoCsInit=0;
 static volatile LONG g_afcIoUsers=0;
@@ -310,12 +312,31 @@ struct AppleFind {
 
 static void AppleLock()
 {
+	/* Count before entering, so shutdown can see a thread that already decided to lock. */
 	if (!g_appleCsInit)
 		return;
+	InterlockedIncrement(&g_appleUsers);
+	if (!g_appleCsInit) {
+		InterlockedDecrement(&g_appleUsers);
+		return;
+	}
 	EnterCriticalSection(&g_appleCs);
+	if (!g_appleCsInit) {
+		LeaveCriticalSection(&g_appleCs);
+		InterlockedDecrement(&g_appleUsers);
+		return;
+	}
+	t_appleHeld++;
 	DrainAppleNotes();
 }
-static void AppleUnlock() { if (g_appleCsInit) LeaveCriticalSection(&g_appleCs); }
+static void AppleUnlock()
+{
+	if (t_appleHeld<=0)
+		return;
+	t_appleHeld--;
+	LeaveCriticalSection(&g_appleCs);
+	InterlockedDecrement(&g_appleUsers);
+}
 /* One Apple file connection is not safe for two threads. Held across a whole
    read, write, or delete, and never while AppleLock is held.
    Unlock does not close phones: ReadAfcNames returns while the caller still uses the connection. */
@@ -337,8 +358,19 @@ static void AfcIoUnlock(void)
 }
 static BOOL AppleTryLock()
 {
-	if (!g_appleCsInit || !TryEnterCriticalSection(&g_appleCs))
+	if (!g_appleCsInit)
 		return FALSE;
+	InterlockedIncrement(&g_appleUsers);
+	if (!g_appleCsInit || !TryEnterCriticalSection(&g_appleCs)) {
+		InterlockedDecrement(&g_appleUsers);
+		return FALSE;
+	}
+	if (!g_appleCsInit) {
+		LeaveCriticalSection(&g_appleCs);
+		InterlockedDecrement(&g_appleUsers);
+		return FALSE;
+	}
+	t_appleHeld++;
 	DrainAppleNotes();
 	return TRUE;
 }
@@ -1640,26 +1672,41 @@ void AppleMdShutdown(void)
 	if (!xferBusy && !ioBusy) {
 		ShutdownClosePhones();
 		SweepGonePhones();
-	} else if (!ioBusy) {
+	} else {
 		for (int i=0;i<g_nphones;i++) {
-			if (!PhoneXferBusy(&g_phones[i]) && !g_phones[i].panicBusy)
-				ClosePhone(&g_phones[i]);
-			else
+			if (PhoneXferBusy(&g_phones[i]) || g_phones[i].panicBusy)
 				g_phones[i].xferGone=TRUE;
+			else if (!ioBusy)
+				ClosePhone(&g_phones[i]);
+			/* A listing holds the shared I/O lock and still uses the connection after the read returns. */
 		}
 	}
 	AppleUnlock();
-	if (!xferBusy && !ioBusy && g_appleCsInit) {
-		ApplePhotosShutdown();
-		g_appleCsInit=FALSE;
-		DeleteCriticalSection(&g_appleCs);
-		/* shortcut: the AFC section stays for the process, a listing can still enter it after unload starts. */
-		if (g_noteCsInit) {
-			DeleteCriticalSection(&g_noteCs);
-			g_noteCsInit=FALSE;
-		}
-	} else if (xferBusy || ioBusy) {
+	if (xferBusy || ioBusy) {
 		MdLog("shutdown: transfer still active, keeping lock");
+		return;
+	}
+	ApplePhotosShutdown();
+	AppleLock();
+	if (AnyXferBusy() || AnyPanicBusy() || g_afcIoUsers!=0) {
+		AppleUnlock();
+		MdLog("shutdown: transfer still active, keeping lock");
+		return;
+	}
+	InterlockedExchange(&g_appleCsInit, FALSE);
+	AppleUnlock();
+	DWORD tw=GetTickCount();
+	while (g_appleUsers!=0 && (GetTickCount()-tw)<2000)
+		Sleep(1);
+	if (g_appleUsers!=0) {
+		MdLog("shutdown: apple lock still held");
+		return;
+	}
+	DeleteCriticalSection(&g_appleCs);
+	/* shortcut: the AFC section stays for the process, a listing can still enter it after unload starts. */
+	if (g_noteCsInit) {
+		DeleteCriticalSection(&g_noteCs);
+		g_noteCsInit=FALSE;
 	}
 }
 
