@@ -2358,7 +2358,6 @@ static BOOL AppDocumentsOpen(ApplePhone* p, const char* bundle, afc_connection* 
    including a house_arrest attempt that is expected to fail over. */
 static void MdLogAt(int level, const char* line)
 {
-	static int cleared=0;
 	char path[MAX_PATH];
 	DWORD n;
 	FILE* f=NULL;
@@ -2369,9 +2368,9 @@ static void MdLogAt(int level, const char* line)
 	if (!n || n>=MAX_PATH-20)
 		return;
 	strcat_s(path, "mobiledevices.log");
-	if (fopen_s(&f, path, cleared ? "a" : "w")!=0 || !f)
+	/* shortcut: log grows across sessions, trim %TEMP%\mobiledevices.log when it gets large. */
+	if (fopen_s(&f, path, "a")!=0 || !f)
 		return;
-	cleared=1;
 	GetLocalTime(&st);
 	fprintf(f, "[%02u:%02u:%02u.%03u] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);
 	fclose(f);
@@ -4316,7 +4315,7 @@ int AppleMdGetFile(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR localPath, ULONG
 		char line[300];
 		_snprintf_s(line, countof(line), _TRUNCATE, "apple get start size=%llu path=%s",
 			(unsigned long long)totalHint, afcPath);
-		MdLog(line);
+		MdLogAt(1, line);
 	}
 	int xferKind=XferKindOf(p, conn);
 	if (xferKind<=0)
@@ -4401,7 +4400,7 @@ int AppleMdGetFile(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR localPath, ULONG
 		char line[300];
 		_snprintf_s(line, countof(line), _TRUNCATE, "apple get end res=%d copied=%llu/%llu path=%s",
 			result, (unsigned long long)totalcopied, (unsigned long long)totalHint, afcPath);
-		MdLog(line);
+		MdLogAt(result==FS_FILE_OK ? 1 : 0, line);
 	}
 	return result;
 }
@@ -4727,7 +4726,7 @@ static int AppleMdPutFileWork(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR local
 		char line[300];
 		_snprintf_s(line, countof(line), _TRUNCATE, "apple put start overwrite=%d size=%llu path=%s",
 			overwrite ? 1 : 0, (unsigned long long)totalsize, afcPath);
-		MdLog(line);
+		MdLogAt(1, line);
 	}
 	ULONGLONG totalcopied=0;
 	DWORD lasttime=GetTickCount();
@@ -4778,7 +4777,7 @@ static int AppleMdPutFileWork(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR local
 		char line[300];
 		_snprintf_s(line, countof(line), _TRUNCATE, "apple put end res=%d copied=%llu/%llu path=%s",
 			result, (unsigned long long)totalcopied, (unsigned long long)totalsize, afcPath);
-		MdLog(line);
+		MdLogAt(result==FS_FILE_OK ? 1 : 0, line);
 	}
 	/* appXfer is dropped by AppleMdPutFile. */
 	return result;
