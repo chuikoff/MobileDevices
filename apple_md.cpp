@@ -33,6 +33,7 @@
 #include "connectionsettings.h"
 #include "cunicode.h"
 #include "fsplugin.h"
+#include "keep_file.h"
 
 typedef void* CFTypeRef;
 typedef void* CFStringRef;
@@ -121,6 +122,7 @@ typedef afc_error_t (*t_AFCFileRefRead)(afc_connection, afc_file_ref, void*, siz
 typedef afc_error_t (*t_AFCFileRefWrite)(afc_connection, afc_file_ref, const void*, size_t);
 typedef afc_error_t (*t_AFCFileRefClose)(afc_connection, afc_file_ref);
 typedef afc_error_t (*t_AFCRemovePath)(afc_connection, const char*);
+typedef afc_error_t (*t_AFCRenamePath)(afc_connection, const char*, const char*);
 typedef afc_error_t (*t_AFCDirectoryCreate)(afc_connection, const char*);
 typedef afc_error_t (*t_AFCDeviceInfoOpen)(afc_connection, afc_dictionary*);
 
@@ -184,6 +186,7 @@ static t_AFCFileRefRead pAFCFileRefRead;
 static t_AFCFileRefWrite pAFCFileRefWrite;
 static t_AFCFileRefClose pAFCFileRefClose;
 static t_AFCRemovePath pAFCRemovePath;
+static t_AFCRenamePath pAFCRenamePath;
 static t_AFCDirectoryCreate pAFCDirectoryCreate;
 static t_AFCDeviceInfoOpen pAFCDeviceInfoOpen;
 
@@ -194,7 +197,13 @@ static HANDLE g_loopThread=NULL;
 static HANDLE g_loopReady=NULL;
 static volatile LONG g_loopStop=0;
 static CRITICAL_SECTION g_appleCs;
-static BOOL g_appleCsInit=FALSE;
+static volatile LONG g_appleCsInit=FALSE;
+static volatile LONG g_appleUsers=0;
+static __declspec(thread) int t_appleHeld=0;
+static CRITICAL_SECTION g_afcIoCs;
+static volatile LONG g_afcIoCsInit=0;
+static volatile LONG g_afcIoUsers=0;
+static __declspec(thread) int t_afcIoHeld=0;
 static BOOL g_loaded=FALSE;
 /* Notify callback must not wait on g_appleCs: the holder may be blocked on the run loop. */
 #define APPLE_NOTE_MAX 32
@@ -303,16 +312,61 @@ struct AppleFind {
 
 static void AppleLock()
 {
-	if (!g_appleCsInit)
+	/* Count first. Shutdown waits on this, and an uninitialized section is never entered. */
+	InterlockedIncrement(&g_appleUsers);
+	if (!g_appleCsInit) {
+		InterlockedDecrement(&g_appleUsers);
 		return;
+	}
 	EnterCriticalSection(&g_appleCs);
+	if (!g_appleCsInit) {
+		LeaveCriticalSection(&g_appleCs);
+		InterlockedDecrement(&g_appleUsers);
+		return;
+	}
+	t_appleHeld++;
 	DrainAppleNotes();
 }
-static void AppleUnlock() { if (g_appleCsInit) LeaveCriticalSection(&g_appleCs); }
+static void AppleUnlock()
+{
+	if (t_appleHeld<=0)
+		return;
+	t_appleHeld--;
+	LeaveCriticalSection(&g_appleCs);
+	InterlockedDecrement(&g_appleUsers);
+}
+/* One Apple file connection is not safe for two threads. Held across a whole
+   read, write, or delete, and never while AppleLock is held.
+   Unlock does not close phones: ReadAfcNames returns while the caller still uses the connection. */
+static void AfcIoLock(void)
+{
+	if (!g_afcIoCsInit)
+		return;
+	InterlockedIncrement(&g_afcIoUsers);
+	EnterCriticalSection(&g_afcIoCs);
+	t_afcIoHeld++;
+}
+static void AfcIoUnlock(void)
+{
+	if (t_afcIoHeld<=0)
+		return;
+	t_afcIoHeld--;
+	LeaveCriticalSection(&g_afcIoCs);
+	InterlockedDecrement(&g_afcIoUsers);
+}
 static BOOL AppleTryLock()
 {
-	if (!g_appleCsInit || !TryEnterCriticalSection(&g_appleCs))
+	InterlockedIncrement(&g_appleUsers);
+	if (!g_appleCsInit || !TryEnterCriticalSection(&g_appleCs)) {
+		InterlockedDecrement(&g_appleUsers);
 		return FALSE;
+	}
+	if (!g_appleCsInit) {
+		LeaveCriticalSection(&g_appleCs);
+		InterlockedDecrement(&g_appleUsers);
+		return FALSE;
+	}
+	t_appleHeld++;
 	DrainAppleNotes();
 	return TRUE;
 }
@@ -905,7 +959,7 @@ static void DropPhoneSession(ApplePhone* p)
    drops the counter and the connection. Sweep only once nothing is in flight. */
 static void SweepGonePhones(void)
 {
-	if (AnyXferBusy() || AnyPanicBusy())
+	if (AnyXferBusy() || AnyPanicBusy() || g_afcIoUsers!=0)
 		return;
 	for (int i=0;i<g_nphones;) {
 		if (!g_phones[i].xferGone) {
@@ -1442,6 +1496,7 @@ static BOOL BindAppleProcs()
 	pAFCFileRefWrite=(t_AFCFileRefWrite)GetProcAddress(g_md, "AFCFileRefWrite");
 	pAFCFileRefClose=(t_AFCFileRefClose)GetProcAddress(g_md, "AFCFileRefClose");
 	pAFCRemovePath=(t_AFCRemovePath)GetProcAddress(g_md, "AFCRemovePath");
+	pAFCRenamePath=(t_AFCRenamePath)GetProcAddress(g_md, "AFCRenamePath");
 	pAFCDirectoryCreate=(t_AFCDirectoryCreate)GetProcAddress(g_md, "AFCDirectoryCreate");
 	pAFCDeviceInfoOpen=(t_AFCDeviceInfoOpen)GetProcAddress(g_md, "AFCDeviceInfoOpen");
 	pCFGetTypeID=(t_CFGetTypeID)GetProcAddress(g_cf, "CFGetTypeID");
@@ -1478,6 +1533,10 @@ static BOOL LoadAppleDlls()
 	if (!g_appleCsInit) {
 		InitializeCriticalSection(&g_appleCs);
 		g_appleCsInit=TRUE;
+	}
+	if (!g_afcIoCsInit) {
+		InitializeCriticalSection(&g_afcIoCs);
+		g_afcIoCsInit=TRUE;
 	}
 	if (!g_noteCsInit) {
 		InitializeCriticalSection(&g_noteCs);
@@ -1595,7 +1654,7 @@ void AppleMdShutdown(void)
 	DWORD t0=GetTickCount();
 	for (;;) {
 		AppleLock();
-		BOOL busy=AnyXferBusy() || AnyPanicBusy();
+		BOOL busy=AnyXferBusy() || AnyPanicBusy() || g_afcIoUsers!=0;
 		AppleUnlock();
 		if (!busy)
 			break;
@@ -1604,33 +1663,49 @@ void AppleMdShutdown(void)
 		Sleep(50);
 	}
 	AppleLock();
-	BOOL busy=AnyXferBusy() || AnyPanicBusy();
-	if (!busy) {
+	BOOL xferBusy=AnyXferBusy() || AnyPanicBusy();
+	BOOL ioBusy=g_afcIoUsers!=0;
+	if (!xferBusy && !ioBusy) {
 		ShutdownClosePhones();
+		SweepGonePhones();
 	} else {
 		for (int i=0;i<g_nphones;i++) {
-			if (!PhoneXferBusy(&g_phones[i]) && !g_phones[i].panicBusy)
-				ClosePhone(&g_phones[i]);
-			else
+			if (PhoneXferBusy(&g_phones[i]) || g_phones[i].panicBusy)
 				g_phones[i].xferGone=TRUE;
+			else if (!ioBusy)
+				ClosePhone(&g_phones[i]);
+			/* A listing holds the shared I/O lock and still uses the connection after the read returns. */
 		}
 	}
 	AppleUnlock();
-	if (g_appleCsInit) {
-		AppleLock();
-		BOOL still=AnyXferBusy() || AnyPanicBusy();
+	if (xferBusy || ioBusy) {
+		MdLog("shutdown: transfer still active, keeping lock");
+		return;
+	}
+	ApplePhotosShutdown();
+	if (!g_appleCsInit)
+		return;
+	AppleLock();
+	if (AnyXferBusy() || AnyPanicBusy() || g_afcIoUsers!=0) {
 		AppleUnlock();
-		if (!still) {
-			ApplePhotosShutdown();
-			DeleteCriticalSection(&g_appleCs);
-			g_appleCsInit=FALSE;
-			if (g_noteCsInit) {
-				DeleteCriticalSection(&g_noteCs);
-				g_noteCsInit=FALSE;
-			}
-		} else {
-			MdLog("shutdown: transfer still active, keeping lock");
-		}
+		MdLog("shutdown: transfer still active, keeping lock");
+		return;
+	}
+	InterlockedExchange(&g_appleCsInit, FALSE);
+	AppleUnlock();
+	DWORD tw=GetTickCount();
+	while (g_appleUsers!=0 && (GetTickCount()-tw)<2000)
+		Sleep(1);
+	if (g_appleUsers!=0) {
+		InterlockedExchange(&g_appleCsInit, TRUE);
+		MdLog("shutdown: apple lock still held");
+		return;
+	}
+	DeleteCriticalSection(&g_appleCs);
+	/* shortcut: the AFC section stays for the process, a listing can still enter it after unload starts. */
+	if (g_noteCsInit) {
+		DeleteCriticalSection(&g_noteCs);
+		g_noteCsInit=FALSE;
 	}
 }
 
@@ -2358,7 +2433,6 @@ static BOOL AppDocumentsOpen(ApplePhone* p, const char* bundle, afc_connection* 
    including a house_arrest attempt that is expected to fail over. */
 static void MdLogAt(int level, const char* line)
 {
-	static int cleared=0;
 	char path[MAX_PATH];
 	DWORD n;
 	FILE* f=NULL;
@@ -2369,9 +2443,9 @@ static void MdLogAt(int level, const char* line)
 	if (!n || n>=MAX_PATH-20)
 		return;
 	strcat_s(path, "mobiledevices.log");
-	if (fopen_s(&f, path, cleared ? "a" : "w")!=0 || !f)
+	/* shortcut: log grows across sessions, trim %TEMP%\mobiledevices.log when it gets large. */
+	if (fopen_s(&f, path, "a")!=0 || !f)
 		return;
-	cleared=1;
 	GetLocalTime(&st);
 	fprintf(f, "[%02u:%02u:%02u.%03u] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);
 	fclose(f);
@@ -2790,8 +2864,11 @@ static int ReadAfcNames(afc_connection conn, const char* path, char*** outNames)
 	afc_directory dir=NULL;
 	if (!conn || !path || !path[0] || !pAFCDirectoryRead)
 		return -1;
-	if (!OpenAfcDir(conn, path, &dir) || !dir)
+	AfcIoLock();
+	if (!OpenAfcDir(conn, path, &dir) || !dir) {
+		AfcIoUnlock();
 		return -1;
+	}
 	int cap=32;
 	int n=0;
 	char** names=(char**)calloc((size_t)cap, sizeof(char*));
@@ -2799,6 +2876,7 @@ static int ReadAfcNames(afc_connection conn, const char* path, char*** outNames)
 		if (pAFCDirectoryClose) {
 			__try { pAFCDirectoryClose(conn, dir); } __except(EXCEPTION_EXECUTE_HANDLER) {}
 		}
+		AfcIoUnlock();
 		return -1;
 	}
 	for (;;) {
@@ -2841,6 +2919,7 @@ static int ReadAfcNames(afc_connection conn, const char* path, char*** outNames)
 			free(names[i]);
 		free(names);
 	}
+	AfcIoUnlock();
 	return n;
 }
 
@@ -3861,12 +3940,16 @@ static int PhotoPull(void* conn, const char* remote, const wchar_t* local)
 {
 	if (!conn || !remote || !remote[0] || !local || !local[0] || !pAFCFileRefRead)
 		return -1;
+	AfcIoLock();
 	afc_file_ref ref=0;
-	if (SafeAfcFileOpen((afc_connection)conn, remote, 1, &ref)!=0 || !ref)
+	if (SafeAfcFileOpen((afc_connection)conn, remote, 1, &ref)!=0 || !ref) {
+		AfcIoUnlock();
 		return -1;
+	}
 	HANDLE out=CreateFileW(local, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (out==INVALID_HANDLE_VALUE) {
 		SafeAfcFileClose((afc_connection)conn, ref);
+		AfcIoUnlock();
 		return -1;
 	}
 	char* buf=(char*)malloc(256*1024);
@@ -3874,6 +3957,7 @@ static int PhotoPull(void* conn, const char* remote, const wchar_t* local)
 		CloseHandle(out);
 		DeleteFileW(local);
 		SafeAfcFileClose((afc_connection)conn, ref);
+		AfcIoUnlock();
 		return -1;
 	}
 	int ok=0;
@@ -3908,6 +3992,7 @@ static int PhotoPull(void* conn, const char* remote, const wchar_t* local)
 	free(buf);
 	CloseHandle(out);
 	SafeAfcFileClose((afc_connection)conn, ref);
+	AfcIoUnlock();
 	if (ok!=0)
 		DeleteFileW(local);
 	return ok;
@@ -4296,28 +4381,6 @@ int AppleMdGetFile(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR localPath, ULONG
 		return kind==AR_PHOTOS_REL ? FS_FILE_NOTFOUND : FS_FILE_READERROR;
 	}
 	afc_file_ref ref=0;
-	if (pAFCFileRefOpen(conn, afcPath, 1, &ref)!=0) {
-		char line[300];
-		_snprintf_s(line, countof(line), _TRUNCATE, "apple get open fail %s", afcPath);
-		MdLog(line);
-		PhoneUnpinAfc(p);
-		return FS_FILE_NOTFOUND;
-	}
-	HANDLE out=CreateFileT((WCHAR*)localPath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
-	if (out==INVALID_HANDLE_VALUE) {
-		char line[160];
-		_snprintf_s(line, countof(line), _TRUNCATE, "apple get local create fail err=%lu", (unsigned long)GetLastError());
-		MdLog(line);
-		SafeAfcFileClose(conn, ref);
-		PhoneUnpinAfc(p);
-		return FS_FILE_WRITEERROR;
-	}
-	{
-		char line[300];
-		_snprintf_s(line, countof(line), _TRUNCATE, "apple get start size=%llu path=%s",
-			(unsigned long long)totalHint, afcPath);
-		MdLog(line);
-	}
 	int xferKind=XferKindOf(p, conn);
 	if (xferKind<=0)
 		xferKind=1;
@@ -4326,6 +4389,35 @@ int AppleMdGetFile(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR localPath, ULONG
 		XferAddKind(p, xferKind, 1);
 		XferAddKind(p, 1, -1);
 		AppleUnlock();
+	}
+	AfcIoLock();
+	if (pAFCFileRefOpen(conn, afcPath, 1, &ref)!=0) {
+		char line[300];
+		_snprintf_s(line, countof(line), _TRUNCATE, "apple get open fail %s", afcPath);
+		MdLog(line);
+		AfcIoUnlock();
+		AppleLock();
+		XferAddKind(p, xferKind, -1);
+		AppleUnlock();
+		return FS_FILE_NOTFOUND;
+	}
+	HANDLE out=CreateFileT((WCHAR*)localPath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+	if (out==INVALID_HANDLE_VALUE) {
+		char line[160];
+		_snprintf_s(line, countof(line), _TRUNCATE, "apple get local create fail err=%lu", (unsigned long)GetLastError());
+		MdLog(line);
+		SafeAfcFileClose(conn, ref);
+		AfcIoUnlock();
+		AppleLock();
+		XferAddKind(p, xferKind, -1);
+		AppleUnlock();
+		return FS_FILE_WRITEERROR;
+	}
+	{
+		char line[300];
+		_snprintf_s(line, countof(line), _TRUNCATE, "apple get start size=%llu path=%s",
+			(unsigned long long)totalHint, afcPath);
+		MdLogAt(1, line);
 	}
 	WCHAR remoteDisp[wdirtypemax];
 	wcslcpy(remoteDisp, L"\\", wdirtypemax-1);
@@ -4387,8 +4479,9 @@ int AppleMdGetFile(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR localPath, ULONG
 	if (result==FS_FILE_OK && totalHint!=0 && totalcopied!=totalHint)
 		result=FS_FILE_READERROR;
 
-	AppleLock();
 	SafeAfcFileClose(conn, ref);
+	AfcIoUnlock();
+	AppleLock();
 	XferAddKind(p, xferKind, -1);
 	AppleUnlock();
 	if (mtime && result==FS_FILE_OK &&
@@ -4401,7 +4494,7 @@ int AppleMdGetFile(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR localPath, ULONG
 		char line[300];
 		_snprintf_s(line, countof(line), _TRUNCATE, "apple get end res=%d copied=%llu/%llu path=%s",
 			result, (unsigned long long)totalcopied, (unsigned long long)totalHint, afcPath);
-		MdLog(line);
+		MdLogAt(result==FS_FILE_OK ? 1 : 0, line);
 	}
 	return result;
 }
@@ -4410,6 +4503,7 @@ int AppleMdGetFile(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR localPath, ULONG
 
 static BOOL AfcDeleteTreeDepth(afc_connection conn, const char* path, int depth)
 {
+	int blocked=0;
 	if (depth>AFC_DELETE_MAX_DEPTH)
 		return FALSE;
 	if (!conn || !path || !path[0] || !pAFCRemovePath)
@@ -4424,14 +4518,22 @@ static BOOL AfcDeleteTreeDepth(afc_connection conn, const char* path, int depth)
 				if (!strcmp(name, ".") || !strcmp(name, ".."))
 					continue;
 				char child[1024];
-				if (AfcJoinChild(child, countof(child), path, name, TRUE)<0)
-					continue;
-				AfcDeleteTreeDepth(conn, child, depth+1);
+				if (AfcJoinChild(child, countof(child), path, name, TRUE)<0) {
+					blocked=1;
+					break;
+				}
+				if (!AfcDeleteTreeDepth(conn, child, depth+1)) {
+					blocked=1;
+					break;
+				}
 			}
 			if (pAFCDirectoryClose)
 				pAFCDirectoryClose(conn, dir);
-		}
+		} else
+			blocked=1;
 	}
+	if (!AfcDirDeleteOk(blocked))
+		return FALSE;
 	return pAFCRemovePath(conn, path)==0;
 }
 
@@ -4468,16 +4570,13 @@ BOOL AppleMdDelete(LPCWSTR deviceName, LPCWSTR relPath)
 		BOOL okRes=okEns && ApplePhotosResolve(key, afcPath, real, 1024);
 		int err=-1;
 		if (okRes && ph->afc && pAFCRemovePath) {
+			AfcIoLock();
 			__try {
 				err=pAFCRemovePath(ph->afc, real);
 			} __except(EXCEPTION_EXECUTE_HANDLER) {
 				err=-1;
 			}
-			if (err!=0) {
-				ULONGLONG sz=0;
-				if (PhotoStat(ph->afc, real, &sz, NULL, NULL)==0)
-					err=0;
-			}
+			AfcIoUnlock();
 		}
 		PhoneUnpinAfc(ph);
 		if (!okRes) {
@@ -4490,7 +4589,7 @@ BOOL AppleMdDelete(LPCWSTR deviceName, LPCWSTR relPath)
 		char line[240];
 		_snprintf_s(line, sizeof(line), _TRUNCATE, "photos delete err=%d %s", err, real);
 		MdLogAt(err!=0 ? 0 : 2, line);
-		if (err!=0)
+		if (!PhotoDeleteOk(err, 0))
 			return FALSE;
 		ApplePhotosTombstone(key, real);
 		return TRUE;
@@ -4506,7 +4605,9 @@ BOOL AppleMdDelete(LPCWSTR deviceName, LPCWSTR relPath)
 	afc_connection conn=NULL;
 	BOOL ok=FALSE;
 	if (ResolveAfc(p, relPath, &conn, afcPath, 1024, TRUE) && conn) {
+		AfcIoLock();
 		ok=AfcDeleteTree(conn, afcPath);
+		AfcIoUnlock();
 		if (!ok)
 			SetPhoneLastError(p, L"Удаление", L"Delete", 0xE8000001, L"Не удалось удалить файл через AFC.", L"Failed to delete file via AFC.");
 	}
@@ -4582,45 +4683,107 @@ static BOOL AfcPathExists(afc_connection conn, const char* path)
 	return TRUE;
 }
 
-static BOOL AfcOpenWriteAny(afc_connection conn, const char* hinted, BOOL overwrite, afc_file_ref* ref, char* used, int usedcch)
+static BOOL AfcWithSuffix(char* dst, size_t dstcch, const char* path, const char* suffix)
 {
-	*ref=0;
-	if (used && usedcch>0)
-		used[0]=0;
-	if (!conn)
+	size_t n, s;
+	if (!dst || !path || !path[0] || !suffix)
 		return FALSE;
-	const char* name=AfcBaseName(hinted);
+	n=strlen(path);
+	s=strlen(suffix);
+	if (n+s>=dstcch)
+		return FALSE;
+	memcpy(dst, path, n);
+	memcpy(dst+n, suffix, s+1);
+	return TRUE;
+}
+
+static int SafeAfcRename(afc_connection conn, const char* from, const char* to)
+{
+	afc_error_t err;
+	if (!pAFCRenamePath || !conn || !from || !from[0] || !to || !to[0])
+		return -1;
+	err=1;
+	__try { err=pAFCRenamePath(conn, from, to); }
+	__except(EXCEPTION_EXECUTE_HANDLER) { err=1; }
+	return err==0 ? 0 : -1;
+}
+
+/* New bytes are already in part. Dest is removed only after part has its name. */
+static int AfcCommitReplace(afc_connection conn, const char* part, const char* dest)
+{
+	char bak[1024];
+	struct ReplaceAct act;
+	int parkOk=0, moveOk=0, unparkOk=1;
+	if (!part || !part[0] || !dest || !dest[0])
+		return 0;
+	if (!AfcWithSuffix(bak, sizeof bak, dest, ".mdold"))
+		return 0;
+	if (!pAFCRenamePath)
+		MdLog("put replace no AFCRenamePath");
+	else if (SafeAfcRename(conn, dest, bak)==0) {
+		parkOk=1;
+		if (SafeAfcRename(conn, part, dest)==0)
+			moveOk=1;
+	}
+	ReplaceDrops(parkOk, moveOk, 1, &act);
+	if (act.unpark)
+		unparkOk=SafeAfcRename(conn, bak, dest)==0;
+	ReplaceDrops(parkOk, moveOk, unparkOk, &act);
+	if (act.drop_temp && pAFCRemovePath) {
+		__try { pAFCRemovePath(conn, part); } __except(EXCEPTION_EXECUTE_HANDLER) {}
+	}
+	if (act.drop_backup && pAFCRemovePath) {
+		__try { pAFCRemovePath(conn, bak); } __except(EXCEPTION_EXECUTE_HANDLER) {}
+	}
+	if (moveOk)
+		return 1;
+	if (parkOk && !unparkOk) {
+		MdLog("put replace restore failed");
+		return -1;
+	}
+	return 0;
+}
+
+static int AfcFillCands(afc_connection conn, const char* hinted, const char** cand, int maxc,
+	char* pSlash, size_t slashcch, char* pDocs, size_t docscch)
+{
+	const char* name;
+	int n=0;
+	if (!conn || !hinted || !cand || maxc<1)
+		return 0;
+	name=AfcBaseName(hinted);
 	if (!name[0] || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
-		return FALSE;
-	while (hinted && *hinted=='/')
+		return 0;
+	while (*hinted=='/')
 		hinted++;
+	if (hinted[0] && n<maxc)
+		cand[n++]=hinted;
+	if (hinted[0] && n<maxc && AfcJoinSlash(pSlash, slashcch, "", hinted))
+		cand[n++]=pSlash;
+	if (!strchr(hinted, '/') && n<maxc &&
+		PathLooksLikeDir(conn, "Documents") &&
+		AfcJoinSlash(pDocs, docscch, "Documents", name) &&
+		strcmp(hinted, pDocs)!=0)
+		cand[n++]=pDocs;
+	return n;
+}
+
+static BOOL AfcOpenWriteAny(afc_connection conn, const char* hinted, afc_file_ref* ref, char* used, int usedcch)
+{
 	char pDocs[512];
 	char pSlash[512];
 	const char* cand[4];
-	int n=0;
-	if (hinted && hinted[0])
-		cand[n++]=hinted;
-	if (hinted && hinted[0] && AfcJoinSlash(pSlash, countof(pSlash), "", hinted))
-		cand[n++]=pSlash;
-	if (hinted && !strchr(hinted, '/') &&
-		PathLooksLikeDir(conn, "Documents") &&
-		AfcJoinSlash(pDocs, countof(pDocs), "Documents", name) &&
-		strcmp(hinted, pDocs)!=0)
-		cand[n++]=pDocs;
-	for (int pass=0; pass<2; pass++) {
-		for (int i=0;i<n;i++) {
-			if (pass==1 && overwrite && AfcPathExists(conn, cand[i]) && pAFCRemovePath) {
-				__try { pAFCRemovePath(conn, cand[i]); }
-				__except(EXCEPTION_EXECUTE_HANDLER) {}
-			}
-			if (AfcOpenWrite(conn, cand[i], ref)) {
-				if (used)
-					AfcCopyStr(used, (size_t)usedcch, cand[i]);
-				return TRUE;
-			}
+	int n, i;
+	*ref=0;
+	if (used && usedcch>0)
+		used[0]=0;
+	n=AfcFillCands(conn, hinted, cand, 4, pSlash, sizeof pSlash, pDocs, sizeof pDocs);
+	for (i=0;i<n;i++) {
+		if (AfcOpenWrite(conn, cand[i], ref)) {
+			if (used)
+				AfcCopyStr(used, (size_t)usedcch, cand[i]);
+			return TRUE;
 		}
-		if (!overwrite)
-			break;
 	}
 	return FALSE;
 }
@@ -4643,7 +4806,7 @@ static void PutUnlock(volatile BOOL* locked)
 }
 
 static int AppleMdPutFileWork(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR localPath, BOOL overwrite,
-	volatile ApplePhone** xferPhone, volatile BOOL* locked)
+	volatile ApplePhone** xferPhone, volatile BOOL* locked, volatile BOOL* ioHeld)
 {
 	WCHAR app[128];
 	char afcPath[1024];
@@ -4685,6 +4848,9 @@ static int AppleMdPutFileWork(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR local
 	if (xferPhone)
 		*xferPhone=p;
 	PutUnlock(locked); /* unlock around I/O. appXfer pins the connection. */
+	AfcIoLock();
+	if (ioHeld)
+		*ioHeld=TRUE;
 	if (!overwrite && pAFCFileInfoOpen) {
 		afc_dictionary dict=NULL;
 		int infoErr=-1;
@@ -4700,17 +4866,33 @@ static int AppleMdPutFileWork(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR local
 		return FS_FILE_READERROR;
 	afc_file_ref ref=0;
 	char usedPath[1024];
+	char opened[1024];
+	int replacing=0;
 	usedPath[0]=0;
-	if (!AfcOpenWriteAny(conn, afcPath, overwrite, &ref, usedPath, 1024)) {
+	opened[0]=0;
+	if (overwrite && AfcPathExists(conn, afcPath)) {
+		replacing=1;
+		/* shortcut: a user file named x.part is truncated by the upload temp, keep both when a leftover can be told from a real file. */
+		if (!AfcWithSuffix(opened, sizeof opened, afcPath, ".part") || !AfcOpenWrite(conn, opened, &ref)) {
+			char line[300];
+			_snprintf_s(line, countof(line), _TRUNCATE, "put fail %s", afcPath);
+			MdLog(line);
+			CloseHandle(in);
+			SetPhoneLastError(p, L"Загрузка в приложение", L"Upload to app", 0xE8000002, L"Не удалось открыть файл на устройстве.", L"Failed to open file on device.");
+			return FS_FILE_WRITEERROR;
+		}
+	} else if (!AfcOpenWriteAny(conn, afcPath, &ref, usedPath, 1024)) {
 		char line[300];
 		_snprintf_s(line, countof(line), _TRUNCATE, "put fail %s", afcPath);
 		MdLog(line);
 		CloseHandle(in);
 		SetPhoneLastError(p, L"Загрузка в приложение", L"Upload to app", 0xE8000002, L"Не удалось открыть файл на устройстве.", L"Failed to open file on device.");
 		return FS_FILE_WRITEERROR;
+	} else {
+		if (usedPath[0])
+			strcpy_s(afcPath, usedPath);
+		AfcCopyStr(opened, sizeof opened, afcPath);
 	}
-	if (usedPath[0])
-		strcpy_s(afcPath, usedPath);
 
 	WCHAR remoteDisp[wdirtypemax];
 	wcslcpy(remoteDisp, L"\\", wdirtypemax-1);
@@ -4727,7 +4909,7 @@ static int AppleMdPutFileWork(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR local
 		char line[300];
 		_snprintf_s(line, countof(line), _TRUNCATE, "apple put start overwrite=%d size=%llu path=%s",
 			overwrite ? 1 : 0, (unsigned long long)totalsize, afcPath);
-		MdLog(line);
+		MdLogAt(1, line);
 	}
 	ULONGLONG totalcopied=0;
 	DWORD lasttime=GetTickCount();
@@ -4770,15 +4952,30 @@ static int AppleMdPutFileWork(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR local
 		result=FS_FILE_WRITEERROR;
 
 	SafeAfcFileClose(conn, ref);
-	if (result!=FS_FILE_OK && afcPath[0] && pAFCRemovePath) {
-		__try { pAFCRemovePath(conn, afcPath); } __except(EXCEPTION_EXECUTE_HANDLER) {}
+	if (result!=FS_FILE_OK) {
+		if (opened[0] && pAFCRemovePath) {
+			__try { pAFCRemovePath(conn, opened); } __except(EXCEPTION_EXECUTE_HANDLER) {}
+		}
+	} else if (replacing) {
+		int rep=AfcCommitReplace(conn, opened, afcPath);
+		if (rep!=1) {
+			result=FS_FILE_WRITEERROR;
+			if (rep<0)
+				SetPhoneLastError(p, L"Загрузка в приложение", L"Upload to app", 0xE8000002,
+					L"Прежний файл лежит рядом под временным именем.",
+					L"The previous file is beside it under a temporary name.");
+			else
+				SetPhoneLastError(p, L"Загрузка в приложение", L"Upload to app", 0xE8000002,
+					L"Прежний файл на месте.",
+					L"The previous file is still there.");
+		}
 	}
 	CloseHandle(in);
 	{
 		char line[300];
 		_snprintf_s(line, countof(line), _TRUNCATE, "apple put end res=%d copied=%llu/%llu path=%s",
 			result, (unsigned long long)totalcopied, (unsigned long long)totalsize, afcPath);
-		MdLog(line);
+		MdLogAt(result==FS_FILE_OK ? 1 : 0, line);
 	}
 	/* appXfer is dropped by AppleMdPutFile. */
 	return result;
@@ -4789,12 +4986,21 @@ int AppleMdPutFile(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR localPath, BOOL 
 	/* Volatile so the except handler sees writes from the try block. */
 	volatile ApplePhone* xferPhone=NULL;
 	volatile BOOL locked=FALSE;
+	volatile BOOL ioHeld=FALSE;
 	int r=FS_FILE_WRITEERROR;
 	__try {
-		r=AppleMdPutFileWork(deviceName, relPath, localPath, overwrite, &xferPhone, &locked);
+		r=AppleMdPutFileWork(deviceName, relPath, localPath, overwrite, &xferPhone, &locked, &ioHeld);
 	} __except(EXCEPTION_EXECUTE_HANDLER) {
 		MdLog("put exception");
 		r=FS_FILE_WRITEERROR;
+		if (ioHeld) {
+			ioHeld=FALSE;
+			AfcIoUnlock();
+		}
+	}
+	if (ioHeld) {
+		ioHeld=FALSE;
+		AfcIoUnlock();
 	}
 	ApplePhone* p=(ApplePhone*)xferPhone;
 	xferPhone=NULL;
