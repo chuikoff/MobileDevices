@@ -199,7 +199,9 @@ static volatile LONG g_loopStop=0;
 static CRITICAL_SECTION g_appleCs;
 static BOOL g_appleCsInit=FALSE;
 static CRITICAL_SECTION g_afcIoCs;
-static BOOL g_afcIoCsInit=FALSE;
+static volatile LONG g_afcIoCsInit=0;
+static volatile LONG g_afcIoUsers=0;
+static __declspec(thread) int t_afcIoHeld=0;
 static BOOL g_loaded=FALSE;
 /* Notify callback must not wait on g_appleCs: the holder may be blocked on the run loop. */
 #define APPLE_NOTE_MAX 32
@@ -320,13 +322,21 @@ static void AfcIoLock(void)
 {
 	if (!g_afcIoCsInit)
 		return;
+	InterlockedIncrement(&g_afcIoUsers);
+	if (!g_afcIoCsInit) {
+		InterlockedDecrement(&g_afcIoUsers);
+		return;
+	}
 	EnterCriticalSection(&g_afcIoCs);
+	t_afcIoHeld++;
 }
 static void AfcIoUnlock(void)
 {
-	if (!g_afcIoCsInit)
+	if (t_afcIoHeld<=0)
 		return;
+	t_afcIoHeld--;
 	LeaveCriticalSection(&g_afcIoCs);
+	InterlockedDecrement(&g_afcIoUsers);
 }
 static BOOL AppleTryLock()
 {
@@ -1619,7 +1629,7 @@ void AppleMdShutdown(void)
 	DWORD t0=GetTickCount();
 	for (;;) {
 		AppleLock();
-		BOOL busy=AnyXferBusy() || AnyPanicBusy();
+		BOOL busy=AnyXferBusy() || AnyPanicBusy() || g_afcIoUsers!=0;
 		AppleUnlock();
 		if (!busy)
 			break;
@@ -1628,10 +1638,11 @@ void AppleMdShutdown(void)
 		Sleep(50);
 	}
 	AppleLock();
-	BOOL busy=AnyXferBusy() || AnyPanicBusy();
-	if (!busy) {
+	BOOL xferBusy=AnyXferBusy() || AnyPanicBusy();
+	BOOL ioBusy=g_afcIoUsers!=0;
+	if (!xferBusy && !ioBusy) {
 		ShutdownClosePhones();
-	} else {
+	} else if (xferBusy) {
 		for (int i=0;i<g_nphones;i++) {
 			if (!PhoneXferBusy(&g_phones[i]) && !g_phones[i].panicBusy)
 				ClosePhone(&g_phones[i]);
@@ -1642,15 +1653,24 @@ void AppleMdShutdown(void)
 	AppleUnlock();
 	if (g_appleCsInit) {
 		AppleLock();
-		BOOL still=AnyXferBusy() || AnyPanicBusy();
+		BOOL still=AnyXferBusy() || AnyPanicBusy() || g_afcIoUsers!=0;
 		AppleUnlock();
 		if (!still) {
 			ApplePhotosShutdown();
 			DeleteCriticalSection(&g_appleCs);
 			g_appleCsInit=FALSE;
 			if (g_afcIoCsInit) {
-				DeleteCriticalSection(&g_afcIoCs);
-				g_afcIoCsInit=FALSE;
+				DWORD tIo;
+				InterlockedExchange(&g_afcIoCsInit, 0);
+				tIo=GetTickCount();
+				while (g_afcIoUsers!=0 && GetTickCount()-tIo<30000)
+					Sleep(50);
+				if (g_afcIoUsers==0)
+					DeleteCriticalSection(&g_afcIoCs);
+				else {
+					InterlockedExchange(&g_afcIoCsInit, 1);
+					MdLog("shutdown: afc io still active, keeping lock");
+				}
 			}
 			if (g_noteCsInit) {
 				DeleteCriticalSection(&g_noteCs);
@@ -4741,25 +4761,6 @@ static BOOL AfcOpenWriteAny(afc_connection conn, const char* hinted, afc_file_re
 	return FALSE;
 }
 
-static int AfcPickExisting(afc_connection conn, const char* hinted, char* used, int usedcch)
-{
-	char pDocs[512];
-	char pSlash[512];
-	const char* cand[4];
-	int n, i;
-	if (used && usedcch>0)
-		used[0]=0;
-	n=AfcFillCands(conn, hinted, cand, 4, pSlash, sizeof pSlash, pDocs, sizeof pDocs);
-	for (i=0;i<n;i++) {
-		if (AfcPathExists(conn, cand[i])) {
-			if (used)
-				AfcCopyStr(used, (size_t)usedcch, cand[i]);
-			return 1;
-		}
-	}
-	return 0;
-}
-
 static void PutLock(volatile BOOL* locked)
 {
 	AppleLock();
@@ -4842,9 +4843,8 @@ static int AppleMdPutFileWork(LPCWSTR deviceName, LPCWSTR relPath, LPCWSTR local
 	int replacing=0;
 	usedPath[0]=0;
 	opened[0]=0;
-	if (overwrite && AfcPickExisting(conn, afcPath, usedPath, 1024) && usedPath[0]) {
+	if (overwrite && AfcPathExists(conn, afcPath)) {
 		replacing=1;
-		strcpy_s(afcPath, usedPath);
 		/* shortcut: a user file named x.part is truncated by the upload temp, keep both when a leftover can be told from a real file. */
 		if (!AfcWithSuffix(opened, sizeof opened, afcPath, ".part") || !AfcOpenWrite(conn, opened, &ref)) {
 			char line[300];

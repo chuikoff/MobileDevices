@@ -3304,6 +3304,7 @@ int __stdcall FsRenMovFileW(WCHAR* OldName,WCHAR* NewName,BOOL Move,BOOL OverWri
 			}
 		} else {
 			int parked=0;
+			int destTaken=0;
 			LPWSTR pDestCross=NULL;
 			HRESULT hr = GetFolderIDFromPathName(WOldName,&pEnumObjectIDs,&pProperties,&pDeviceContent,&pStorageID);
 			if (SUCCEEDED(hr)) {
@@ -3342,30 +3343,21 @@ int __stdcall FsRenMovFileW(WCHAR* OldName,WCHAR* NewName,BOOL Move,BOOL OverWri
 						didCopy=WpdCopyOrMoveObject(pDeviceContent,pItemStorageID,pStorageID2,FALSE);
 					if (didMove || didCopy) {
 						result=FS_FILE_OK;
+						destTaken=1;
 						if (!samename && pProperties2) {
 							if (pEnumObjectIDs2)
 								pEnumObjectIDs2->Reset();
 							LPWSTR copiedId=NULL;
 							int found=NameExistsInEnum(pEnumObjectIDs2,p,pProperties2,&copiedId);
 							if (found==1 && copiedId) {
-								IPortableDeviceValues* nv=NULL;
-								if (SUCCEEDED(CoCreateInstance(CLSID_PortableDeviceValues,NULL,
-									CLSCTX_INPROC_SERVER,IID_IPortableDeviceValues,(VOID**)&nv)) && nv) {
-									nv->SetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, p2);
-									nv->SetStringValue(WPD_OBJECT_NAME, p2);
-									HRESULT hrn=pProperties2->SetValues(copiedId,nv,NULL);
-									if (FAILED(hrn)) {
-										nv->Clear();
-										nv->SetStringValue(WPD_OBJECT_NAME, p2);
-										hrn=pProperties2->SetValues(copiedId,nv,NULL);
-									}
-									if (FAILED(hrn))
-										result=FS_FILE_WRITEERROR;
-									SAFE_RELEASE(nv);
+								if (!WpdApplyName(pProperties2, copiedId, p2)) {
+									result=FS_FILE_WRITEERROR;
+									destTaken=0;
 								}
 								CoTaskMemFree(copiedId);
 							} else if (!didMove) {
 								result=FS_FILE_WRITEERROR;
+								destTaken=0;
 							}
 						}
 						if (result==FS_FILE_OK && didCopy && Move && !FsDeleteFileW(OldName))
@@ -3381,8 +3373,10 @@ int __stdcall FsRenMovFileW(WCHAR* OldName,WCHAR* NewName,BOOL Move,BOOL OverWri
 			}
 			if (result==FS_FILE_NOTFOUND)
 				result=CopyMoveViaLocalTemp(OldName, NewName, Move, OverWrite, ri);
+			if (result==FS_FILE_OK)
+				destTaken=1;
 			if (parked)
-				WpdFinishPark(1, result==FS_FILE_OK, pProperties2, pDeviceContent2, pDestCross, p2);
+				WpdFinishPark(1, destTaken, pProperties2, pDeviceContent2, pDestCross, p2);
 			if (pDestCross)
 				CoTaskMemFree(pDestCross);
 		}
