@@ -317,8 +317,8 @@ static void AppleLock()
 }
 static void AppleUnlock() { if (g_appleCsInit) LeaveCriticalSection(&g_appleCs); }
 /* One Apple file connection is not safe for two threads. Held across a whole
-   read, write, or delete, and never while AppleLock is held. */
-static void SweepGonePhones(void);
+   read, write, or delete, and never while AppleLock is held.
+   Unlock does not close phones: ReadAfcNames returns while the caller still uses the connection. */
 static void AfcIoLock(void)
 {
 	if (!g_afcIoCsInit)
@@ -329,18 +329,11 @@ static void AfcIoLock(void)
 }
 static void AfcIoUnlock(void)
 {
-	LONG left;
 	if (t_afcIoHeld<=0)
 		return;
 	t_afcIoHeld--;
 	LeaveCriticalSection(&g_afcIoCs);
-	left=InterlockedDecrement(&g_afcIoUsers);
-	/* Phones marked during shutdown are closed once the last listing drops the lock. */
-	if (left==0 && g_appleCsInit) {
-		AppleLock();
-		SweepGonePhones();
-		AppleUnlock();
-	}
+	InterlockedDecrement(&g_afcIoUsers);
 }
 static BOOL AppleTryLock()
 {
@@ -1646,38 +1639,27 @@ void AppleMdShutdown(void)
 	BOOL ioBusy=g_afcIoUsers!=0;
 	if (!xferBusy && !ioBusy) {
 		ShutdownClosePhones();
-	} else {
+		SweepGonePhones();
+	} else if (!ioBusy) {
 		for (int i=0;i<g_nphones;i++) {
-			/* A listing holds the AFC lock and is not a transfer. Close that phone after it unlocks. */
-			if (!ioBusy && !PhoneXferBusy(&g_phones[i]) && !g_phones[i].panicBusy)
+			if (!PhoneXferBusy(&g_phones[i]) && !g_phones[i].panicBusy)
 				ClosePhone(&g_phones[i]);
 			else
 				g_phones[i].xferGone=TRUE;
 		}
 	}
-	BOOL still=xferBusy || ioBusy;
-	if (!still)
-		SweepGonePhones();
 	AppleUnlock();
-	if (g_appleCsInit) {
-		AppleLock();
-		still=AnyXferBusy() || AnyPanicBusy() || g_afcIoUsers!=0;
-		if (!still) {
-			SweepGonePhones();
-			ApplePhotosShutdown();
-			g_appleCsInit=FALSE;
+	if (!xferBusy && !ioBusy && g_appleCsInit) {
+		ApplePhotosShutdown();
+		g_appleCsInit=FALSE;
+		DeleteCriticalSection(&g_appleCs);
+		/* shortcut: the AFC section stays for the process, a listing can still enter it after unload starts. */
+		if (g_noteCsInit) {
+			DeleteCriticalSection(&g_noteCs);
+			g_noteCsInit=FALSE;
 		}
-		AppleUnlock();
-		if (!still) {
-			DeleteCriticalSection(&g_appleCs);
-			/* shortcut: the AFC section stays for the process, a listing can still enter it after unload starts. */
-			if (g_noteCsInit) {
-				DeleteCriticalSection(&g_noteCs);
-				g_noteCsInit=FALSE;
-			}
-		} else {
-			MdLog("shutdown: transfer still active, keeping lock");
-		}
+	} else if (xferBusy || ioBusy) {
+		MdLog("shutdown: transfer still active, keeping lock");
 	}
 }
 
