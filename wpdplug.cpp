@@ -2611,7 +2611,8 @@ int NameExistsInEnum(IEnumPortableDeviceObjectIDs* pEnumObjectIDs,PWSTR pSearchN
 						}
 					} else if (!alsoFound && showname[0] && wcscmp(showname,alsoName)==0) {
 						alsoFound=1;
-						if (pAlsoId) {
+						/* A folder named name.part is left alone. Delete is recursive. */
+						if (pAlsoId && !IsWpdFolderObject(pObjectProperties)) {
 							*pAlsoId=szObjectIDArray[i];
 							szObjectIDArray[i]=NULL;
 						}
@@ -3830,8 +3831,9 @@ int __stdcall FsPutFileW(WCHAR* LocalName,WCHAR* RemoteName,int CopyFlags)
 						pPartStorageID=NULL;
 					}
 				} else {
-					if (pPartStorageID) {
-						/* shortcut: uploading "x" also removes a real file named "x.part", same as overwrite. */
+					BOOL isOverwrite=(i==1 && OverWrite && partName[0]!=0);
+					/* Overwrite writes to name.part, so the old one has to go first. The original file is still there. */
+					if (pPartStorageID && isOverwrite) {
 						HRESULT hrOldPart=WpdDeleteObject(pDeviceContent, pPartStorageID);
 						char line[256], part8[128];
 						WpdStrUtf8(partName, part8, sizeof(part8));
@@ -3840,7 +3842,6 @@ int __stdcall FsPutFileW(WCHAR* LocalName,WCHAR* RemoteName,int CopyFlags)
 						CoTaskMemFree(pPartStorageID);
 						pPartStorageID=NULL;
 					}
-					BOOL isOverwrite=(i==1 && OverWrite && partName[0]!=0);
 					LPCWSTR uploadName=isOverwrite ? partName : p;
 					hr=S_OK;
 					if (SUCCEEDED(hr)) {
@@ -4349,6 +4350,18 @@ int __stdcall FsPutFileW(WCHAR* LocalName,WCHAR* RemoteName,int CopyFlags)
 					} else
 						CloseHandle(f);
 				}
+			}
+			if (pPartStorageID) {
+				/* shortcut: a user file named x.part is removed after x is written, keep both when a leftover can be told from a real file. */
+				if (result==FS_FILE_OK) {
+					HRESULT hrOldPart=WpdDeleteObject(pDeviceContent, pPartStorageID);
+					char line[256], part8[128];
+					WpdStrUtf8(partName, part8, sizeof(part8));
+					_snprintf_s(line, sizeof(line), _TRUNCATE, "wpd put stale part del hr=0x%08lX name=%s", (unsigned long)hrOldPart, part8);
+					WpdTraceAt(FAILED(hrOldPart) ? 0 : 1, line);
+				}
+				CoTaskMemFree(pPartStorageID);
+				pPartStorageID=NULL;
 			}
 			if (pItemStorageID)
 				CoTaskMemFree(pItemStorageID);
