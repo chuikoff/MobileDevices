@@ -17,6 +17,7 @@
 #include "apple_md.h"
 #include "apple_photos.h"
 #include "wpd_rename_ok.h"
+#include "keep_file.h"
 
 #define DefPluginTitle PLUGIN_DISPLAY_NAME
 
@@ -3116,6 +3117,65 @@ BOOL __stdcall FsRemoveDirW(WCHAR* RemoteName)
 	return FsDeleteFileW(RemoteName);
 }
 
+static int WpdBackupName(WCHAR* dst, int cch, const WCHAR* name)
+{
+	if (!dst || cch<=0 || !name || !name[0])
+		return 0;
+	return swprintf_s(dst, (size_t)cch, L"%s.mdold", name)>0;
+}
+
+/* 1 when the name the file list shows was written. */
+static int WpdApplyName(IPortableDeviceProperties* props, LPCWSTR objectId, LPCWSTR name)
+{
+	IPortableDeviceValues* vals=NULL;
+	IPortableDeviceValues* res=NULL;
+	HRESULT hrSet, hrOrig;
+	int ok;
+	if (!props || !objectId || !objectId[0] || !name || !name[0])
+		return 0;
+	if (FAILED(CoCreateInstance(CLSID_PortableDeviceValues, NULL, CLSCTX_INPROC_SERVER,
+		IID_IPortableDeviceValues, (void**)&vals)) || !vals)
+		return 0;
+	vals->SetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, name);
+	vals->SetStringValue(WPD_OBJECT_NAME, name);
+	hrOrig=E_FAIL;
+	hrSet=props->SetValues(objectId, vals, &res);
+	if (hrSet!=S_OK && res)
+		res->GetErrorValue(WPD_OBJECT_ORIGINAL_FILE_NAME, &hrOrig);
+	SAFE_RELEASE(res);
+	ok=WpdOrigNameSet((long)hrSet, (long)hrOrig);
+	if (!ok) {
+		hrOrig=E_FAIL;
+		vals->Clear();
+		vals->SetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, name);
+		hrSet=props->SetValues(objectId, vals, &res);
+		if (hrSet!=S_OK && res)
+			res->GetErrorValue(WPD_OBJECT_ORIGINAL_FILE_NAME, &hrOrig);
+		SAFE_RELEASE(res);
+		ok=WpdOrigNameSet((long)hrSet, (long)hrOrig);
+	}
+	SAFE_RELEASE(vals);
+	return ok;
+}
+
+/* Drop the parked object only after the source has the destination name. */
+static void WpdFinishPark(int parked, int moved, IPortableDeviceProperties* props,
+	IPortableDeviceContent* content, LPWSTR parkId, const WCHAR* destName)
+{
+	struct ReplaceAct act;
+	int restored=1;
+	if (!parked || !props || !parkId || !destName)
+		return;
+	ReplaceDrops(1, moved, 1, &act);
+	if (act.unpark)
+		restored=WpdApplyName(props, parkId, destName);
+	ReplaceDrops(1, moved, restored, &act);
+	if (act.unpark && !restored)
+		WpdTrace("wpd rename restore failed");
+	if (act.drop_backup && content && WpdDeleteObject(content, parkId)!=S_OK)
+		WpdTrace("wpd rename drop old failed");
+}
+
 int __stdcall FsRenMovFileW(WCHAR* OldName,WCHAR* NewName,BOOL Move,BOOL OverWrite,RemoteInfoStruct* ri)
 {
 	if (!OldName || !NewName || !OldName[0] || !NewName[0])
@@ -3209,11 +3269,17 @@ int __stdcall FsRenMovFileW(WCHAR* OldName,WCHAR* NewName,BOOL Move,BOOL OverWri
 					CoTaskMemFree(pDestStorageID);
 					pDestStorageID=NULL;
 				}
+				int parked=0;
 				if (i2) {
 					if (i2==2)
 						result=FS_FILE_WRITEERROR;
 					else if (OverWrite) {
-						if (!FsDeleteFileW(NewName)) {
+						WCHAR bak[wdirtypemax];
+						if (i && pItemStorageID && pDestStorageID &&
+							WpdBackupName(bak, wdirtypemax, p2) &&
+							WpdApplyName(pProperties, pDestStorageID, bak))
+							parked=1;
+						else {
 							result=FS_FILE_WRITEERROR;
 							i=0;
 						}
@@ -3222,43 +3288,23 @@ int __stdcall FsRenMovFileW(WCHAR* OldName,WCHAR* NewName,BOOL Move,BOOL OverWri
 						result=FS_FILE_EXISTS;
 					}
 				}
-				if (pDestStorageID)
-					CoTaskMemFree(pDestStorageID);
 				if (i!=0 && pItemStorageID) {
-					IPortableDeviceValues* pObjectProperties=NULL;
-					IPortableDeviceValues* pResultProperties=NULL;
-					hr = CoCreateInstance(CLSID_PortableDeviceValues,
-                              NULL,
-                              CLSCTX_INPROC_SERVER,
-							  IID_IPortableDeviceValues,
-                              (VOID**)&pObjectProperties);
-					if (SUCCEEDED(hr)) {
-						hr = pObjectProperties->SetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, p2);
-						hr = pObjectProperties->SetStringValue(WPD_OBJECT_NAME, p2);
-					}
-					if (SUCCEEDED(hr)) {
-						hr=pProperties->SetValues(pItemStorageID,pObjectProperties,&pResultProperties);
-						if (FAILED(hr)) {
-							hr = pObjectProperties->Clear();
-							if (SUCCEEDED(hr))
-								hr = pObjectProperties->SetStringValue(WPD_OBJECT_NAME, p2);
-							if (SUCCEEDED(hr))
-								hr=pProperties->SetValues(pItemStorageID,pObjectProperties,NULL);
-						}
-					}
-					if (SUCCEEDED(hr)) {
-						if (hr!=S_FALSE) {
-							RemoveFullPathFromCache(OldName);
-							RemoveFullPathFromCache(NewName);
-							result=FS_FILE_OK;
-						}
+					int moved=WpdApplyName(pProperties, pItemStorageID, p2);
+					WpdFinishPark(parked, moved, pProperties, pDeviceContent, pDestStorageID, p2);
+					if (moved) {
+						RemoveFullPathFromCache(OldName);
+						RemoveFullPathFromCache(NewName);
+						result=FS_FILE_OK;
 					} else
 						result=FS_FILE_WRITEERROR;
-					SAFE_RELEASE(pObjectProperties);
-					SAFE_RELEASE(pResultProperties);
-				}
+				} else if (parked)
+					WpdFinishPark(1, 0, pProperties, pDeviceContent, pDestStorageID, p2);
+				if (pDestStorageID)
+					CoTaskMemFree(pDestStorageID);
 			}
 		} else {
+			int parked=0;
+			LPWSTR pDestCross=NULL;
 			HRESULT hr = GetFolderIDFromPathName(WOldName,&pEnumObjectIDs,&pProperties,&pDeviceContent,&pStorageID);
 			if (SUCCEEDED(hr)) {
 				hr = GetFolderIDFromPathName(WNewName,&pEnumObjectIDs2,&pProperties2,&pDeviceContent2,&pStorageID2);
@@ -3268,12 +3314,17 @@ int __stdcall FsRenMovFileW(WCHAR* OldName,WCHAR* NewName,BOOL Move,BOOL OverWri
 				result=FS_FILE_READERROR;
 			if (SUCCEEDED(hr)) {
 				int i=NameExistsInEnum(pEnumObjectIDs,p,pProperties,&pItemStorageID);
-				int i2=NameExistsInEnum(pEnumObjectIDs2,p2,pProperties2,NULL);
+				int i2=NameExistsInEnum(pEnumObjectIDs2,p2,pProperties2,&pDestCross);
 				if (i2) {
 					if (i2==2)
 						result=FS_FILE_WRITEERROR;
 					else if (OverWrite) {
-						if (!FsDeleteFileW(NewName)) {
+						WCHAR bak[wdirtypemax];
+						if (i && pItemStorageID && pDestCross &&
+							WpdBackupName(bak, wdirtypemax, p2) &&
+							WpdApplyName(pProperties2, pDestCross, bak))
+							parked=1;
+						else {
 							result=FS_FILE_WRITEERROR;
 							i=0;
 						}
@@ -3330,6 +3381,10 @@ int __stdcall FsRenMovFileW(WCHAR* OldName,WCHAR* NewName,BOOL Move,BOOL OverWri
 			}
 			if (result==FS_FILE_NOTFOUND)
 				result=CopyMoveViaLocalTemp(OldName, NewName, Move, OverWrite, ri);
+			if (parked)
+				WpdFinishPark(1, result==FS_FILE_OK, pProperties2, pDeviceContent2, pDestCross, p2);
+			if (pDestCross)
+				CoTaskMemFree(pDestCross);
 		}
 		if (pItemStorageID)
 			CoTaskMemFree(pItemStorageID);
