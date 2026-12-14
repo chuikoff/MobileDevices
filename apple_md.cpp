@@ -312,9 +312,7 @@ struct AppleFind {
 
 static void AppleLock()
 {
-	/* Count before entering, so shutdown can see a thread that already decided to lock. */
-	if (!g_appleCsInit)
-		return;
+	/* Count first. Shutdown waits on this, and an uninitialized section is never entered. */
 	InterlockedIncrement(&g_appleUsers);
 	if (!g_appleCsInit) {
 		InterlockedDecrement(&g_appleUsers);
@@ -358,8 +356,6 @@ static void AfcIoUnlock(void)
 }
 static BOOL AppleTryLock()
 {
-	if (!g_appleCsInit)
-		return FALSE;
 	InterlockedIncrement(&g_appleUsers);
 	if (!g_appleCsInit || !TryEnterCriticalSection(&g_appleCs)) {
 		InterlockedDecrement(&g_appleUsers);
@@ -1687,6 +1683,8 @@ void AppleMdShutdown(void)
 		return;
 	}
 	ApplePhotosShutdown();
+	if (!g_appleCsInit)
+		return;
 	AppleLock();
 	if (AnyXferBusy() || AnyPanicBusy() || g_afcIoUsers!=0) {
 		AppleUnlock();
@@ -1699,6 +1697,7 @@ void AppleMdShutdown(void)
 	while (g_appleUsers!=0 && (GetTickCount()-tw)<2000)
 		Sleep(1);
 	if (g_appleUsers!=0) {
+		InterlockedExchange(&g_appleCsInit, TRUE);
 		MdLog("shutdown: apple lock still held");
 		return;
 	}
