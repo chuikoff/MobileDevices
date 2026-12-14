@@ -318,25 +318,29 @@ static void AppleLock()
 static void AppleUnlock() { if (g_appleCsInit) LeaveCriticalSection(&g_appleCs); }
 /* One Apple file connection is not safe for two threads. Held across a whole
    read, write, or delete, and never while AppleLock is held. */
+static void SweepGonePhones(void);
 static void AfcIoLock(void)
 {
 	if (!g_afcIoCsInit)
 		return;
 	InterlockedIncrement(&g_afcIoUsers);
-	if (!g_afcIoCsInit) {
-		InterlockedDecrement(&g_afcIoUsers);
-		return;
-	}
 	EnterCriticalSection(&g_afcIoCs);
 	t_afcIoHeld++;
 }
 static void AfcIoUnlock(void)
 {
+	LONG left;
 	if (t_afcIoHeld<=0)
 		return;
 	t_afcIoHeld--;
 	LeaveCriticalSection(&g_afcIoCs);
-	InterlockedDecrement(&g_afcIoUsers);
+	left=InterlockedDecrement(&g_afcIoUsers);
+	/* Phones marked during shutdown are closed once the last listing drops the lock. */
+	if (left==0 && g_appleCsInit) {
+		AppleLock();
+		SweepGonePhones();
+		AppleUnlock();
+	}
 }
 static BOOL AppleTryLock()
 {
@@ -934,7 +938,7 @@ static void DropPhoneSession(ApplePhone* p)
    drops the counter and the connection. Sweep only once nothing is in flight. */
 static void SweepGonePhones(void)
 {
-	if (AnyXferBusy() || AnyPanicBusy())
+	if (AnyXferBusy() || AnyPanicBusy() || g_afcIoUsers!=0)
 		return;
 	for (int i=0;i<g_nphones;) {
 		if (!g_phones[i].xferGone) {
@@ -1642,36 +1646,31 @@ void AppleMdShutdown(void)
 	BOOL ioBusy=g_afcIoUsers!=0;
 	if (!xferBusy && !ioBusy) {
 		ShutdownClosePhones();
-	} else if (xferBusy) {
+	} else {
 		for (int i=0;i<g_nphones;i++) {
-			if (!PhoneXferBusy(&g_phones[i]) && !g_phones[i].panicBusy)
+			/* A listing holds the AFC lock and is not a transfer. Close that phone after it unlocks. */
+			if (!ioBusy && !PhoneXferBusy(&g_phones[i]) && !g_phones[i].panicBusy)
 				ClosePhone(&g_phones[i]);
 			else
 				g_phones[i].xferGone=TRUE;
 		}
 	}
+	BOOL still=xferBusy || ioBusy;
+	if (!still)
+		SweepGonePhones();
 	AppleUnlock();
 	if (g_appleCsInit) {
 		AppleLock();
-		BOOL still=AnyXferBusy() || AnyPanicBusy() || g_afcIoUsers!=0;
+		still=AnyXferBusy() || AnyPanicBusy() || g_afcIoUsers!=0;
+		if (!still) {
+			SweepGonePhones();
+			ApplePhotosShutdown();
+			g_appleCsInit=FALSE;
+		}
 		AppleUnlock();
 		if (!still) {
-			ApplePhotosShutdown();
 			DeleteCriticalSection(&g_appleCs);
-			g_appleCsInit=FALSE;
-			if (g_afcIoCsInit) {
-				DWORD tIo;
-				InterlockedExchange(&g_afcIoCsInit, 0);
-				tIo=GetTickCount();
-				while (g_afcIoUsers!=0 && GetTickCount()-tIo<30000)
-					Sleep(50);
-				if (g_afcIoUsers==0)
-					DeleteCriticalSection(&g_afcIoCs);
-				else {
-					InterlockedExchange(&g_afcIoCsInit, 1);
-					MdLog("shutdown: afc io still active, keeping lock");
-				}
-			}
+			/* shortcut: the AFC section stays for the process, a listing can still enter it after unload starts. */
 			if (g_noteCsInit) {
 				DeleteCriticalSection(&g_noteCs);
 				g_noteCsInit=FALSE;
