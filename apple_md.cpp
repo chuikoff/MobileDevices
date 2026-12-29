@@ -1857,6 +1857,7 @@ BOOL AppleMdFillInfoEx(LPCWSTR deviceName, PluginDeviceInfo* info, BOOL activeDi
 		return FALSE;
 	memset(info, 0, sizeof(*info));
 	info->battery=-1;
+	info->powerSource=-1;
 	info->batteryHealth=-1;
 	info->batteryCycles=-1;
 	info->hasConnectionInfo=TRUE;

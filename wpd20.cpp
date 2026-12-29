@@ -97,14 +97,6 @@ BOOL ShouldHideWpdDevice(IPortableDeviceManager* mgr, LPCWSTR pnpId, LPCWSTR fri
 	static const WCHAR* apple[]={
 		L"Apple", L"iPhone", L"iPad", L"iPod", L"VID_05AC"
 	};
-	static const WCHAR* androidHint[]={
-		L"Android", L"Google", L"Pixel", L"Samsung", L"Galaxy", L"Xiaomi", L"Redmi",
-		L"POCO", L"HUAWEI", L"Honor", L"OnePlus", L"OPPO", L"vivo", L"Realme",
-		L"Motorola", L"Sony", L"ASUS", L"ZTE", L"Nokia", L"Nothing", L"Fairphone",
-		L"VID_18D1", L"VID_04E8", L"VID_22B8", L"VID_0BB4", L"VID_12D1", L"VID_2717",
-		L"VID_2A70", L"VID_0FCE", L"VID_0E8D", L"VID_05C6", L"VID_0B05", L"VID_2A45",
-		L"VID_22D9", L"VID_19D2"
-	};
 	WCHAR desc[256]=L"";
 	DWORD dlen=256;
 	if (mgr && pnpId)
@@ -113,12 +105,10 @@ BOOL ShouldHideWpdDevice(IPortableDeviceManager* mgr, LPCWSTR pnpId, LPCWSTR fri
 		ContainsAny(desc, junk, (int)(sizeof(junk)/sizeof(junk[0]))) ||
 		ContainsAny(pnpId, junk, (int)(sizeof(junk)/sizeof(junk[0]))))
 		return TRUE;
+	/* Apple is listed through lockdown. Any other WPD device stays visible. */
 	if (ContainsAny(friendly, apple, 5) || ContainsAny(desc, apple, 5) || ContainsAny(pnpId, apple, 5))
 		return TRUE;
-	int nh=(int)(sizeof(androidHint)/sizeof(androidHint[0]));
-	if (ContainsAny(friendly, androidHint, nh) || ContainsAny(desc, androidHint, nh) || ContainsAny(pnpId, androidHint, nh))
-		return FALSE;
-	return TRUE;
+	return FALSE;
 }
 
 static BOOL PnpIdToInstanceId(LPCWSTR pnp, WCHAR* inst, DWORD instcch)
@@ -212,6 +202,16 @@ static BOOL IsPlaceholderOsVersion(const WCHAR* s)
 		|| _wcsicmp(s, L"0")==0 || _wcsicmp(s, L"0.0")==0 || _wcsicmp(s, L"0.0.0")==0
 		|| _wcsicmp(s, L"unknown")==0 || _wcsicmp(s, L"none")==0 || _wcsicmp(s, L"n/a")==0
 		|| _wcsicmp(s, L"mtp")==0 || _wcsicmp(s, L"android")==0;
+}
+
+/* MTP reports a generic tree as "Hierarchical" or its translation. That is not a filesystem. */
+static BOOL IsGenericFsName(const WCHAR* s)
+{
+	if (!s || !s[0])
+		return TRUE;
+	return StrStrIW(s, L"hierarch")!=NULL || StrStrIW(s, L"иерарх")!=NULL
+		|| StrStrIW(s, L"generic")!=NULL || StrStrIW(s, L"undefined")!=NULL
+		|| StrStrIW(s, L"unknown")!=NULL;
 }
 
 static void TrimTrailingDotZero(WCHAR* s)
@@ -370,6 +370,7 @@ BOOL QueryDeviceInfoEx(LPCWSTR remoteName, PluginDeviceInfo* info, BOOL activeDi
 		return FALSE;
 	memset(info, 0, sizeof(*info));
 	info->battery=-1;
+	info->powerSource=-1;
 	info->batteryHealth=-1;
 	info->batteryCycles=-1;
 
@@ -479,6 +480,11 @@ BOOL QueryDeviceInfoEx(LPCWSTR remoteName, PluginDeviceInfo* info, BOOL activeDi
 			if (_wcsicmp(info->os, L"Android")==0)
 				ScanAndroidVersionProps(props, info);
 			info->battery=ReadBatteryPercent(v);
+			{
+				ULONG src=0;
+				if (SUCCEEDED(v->GetUnsignedIntegerValue(WPD_DEVICE_POWER_SOURCE, &src)))
+					info->powerSource=(int)src;
+			}
 			SAFE_RELEASE(v);
 		}
 		SAFE_RELEASE(keys);
@@ -498,6 +504,8 @@ BOOL QueryDeviceInfoEx(LPCWSTR remoteName, PluginDeviceInfo* info, BOOL activeDi
 				sk->Add(WPD_STORAGE_DESCRIPTION);
 				sk->Add(WPD_STORAGE_FREE_SPACE_IN_BYTES);
 				sk->Add(WPD_STORAGE_CAPACITY);
+				sk->Add(WPD_STORAGE_TYPE);
+				sk->Add(WPD_STORAGE_FILE_SYSTEM_TYPE);
 				for (DWORD i=0;i<fetched;i++) {
 					if (info->nstor<DEVICE_INFO_MAX_STOR) {
 						IPortableDeviceValues* sv=NULL;
@@ -519,6 +527,12 @@ BOOL QueryDeviceInfoEx(LPCWSTR remoteName, PluginDeviceInfo* info, BOOL activeDi
 									wcslcpy(info->stor[n].name, L"Storage", 80);
 								info->stor[n].capacityBytes=cap;
 								info->stor[n].freeBytes=freeb;
+								{
+									ULONG stype=0;
+									if (SUCCEEDED(sv->GetUnsignedIntegerValue(WPD_STORAGE_TYPE, &stype)))
+										info->stor[n].kind=(int)stype;
+									CopyWpdString(sv, WPD_STORAGE_FILE_SYSTEM_TYPE, info->stor[n].fs, 40);
+								}
 								info->nstor++;
 							}
 							SAFE_RELEASE(sv);
@@ -602,8 +616,16 @@ void FormatDeviceInfo(int lang, const PluginDeviceInfo* info, WCHAR* out, int ou
 		swprintf_s(line, L"IMEI2: %s\r\n", info->imei2);
 		wcslcat(out, line, outcch);
 	}
-	if (info->battery>=0)
+	if (info->battery>=0 && info->powerSource==WPD_POWER_SOURCE_BATTERY)
+		swprintf_s(line, ru ? L"Батарея: %d%%, от батареи\r\n" : L"Battery: %d%%, on battery\r\n", info->battery);
+	else if (info->battery>=0 && info->powerSource==WPD_POWER_SOURCE_EXTERNAL)
+		swprintf_s(line, ru ? L"Батарея: %d%%, от сети\r\n" : L"Battery: %d%%, external power\r\n", info->battery);
+	else if (info->battery>=0)
 		swprintf_s(line, ru ? L"Батарея: %d%%\r\n" : L"Battery: %d%%\r\n", info->battery);
+	else if (info->powerSource==WPD_POWER_SOURCE_BATTERY)
+		swprintf_s(line, ru ? L"Батарея: %s, от батареи\r\n" : L"Battery: %s, on battery\r\n", na);
+	else if (info->powerSource==WPD_POWER_SOURCE_EXTERNAL)
+		swprintf_s(line, ru ? L"Батарея: %s, от сети\r\n" : L"Battery: %s, external power\r\n", na);
 	else
 		swprintf_s(line, ru ? L"Батарея: %s\r\n" : L"Battery: %s\r\n", na);
 	wcslcat(out, line, outcch);
@@ -626,11 +648,27 @@ void FormatDeviceInfo(int lang, const PluginDeviceInfo* info, WCHAR* out, int ou
 	} else {
 		for (int i=0;i<info->nstor;i++) {
 			WCHAR fs[64], cs[64];
+			const WCHAR* kind=NULL;
+			if (info->stor[i].kind==WPD_STORAGE_TYPE_REMOVABLE_ROM || info->stor[i].kind==WPD_STORAGE_TYPE_REMOVABLE_RAM)
+				kind=ru ? L"съёмная" : L"removable";
+			else if (info->stor[i].kind==WPD_STORAGE_TYPE_FIXED_ROM || info->stor[i].kind==WPD_STORAGE_TYPE_FIXED_RAM)
+				kind=ru ? L"встроенная" : L"internal";
+			const BOOL realFs=!IsGenericFsName(info->stor[i].fs);
 			if (info->stor[i].capacityBytes || info->stor[i].freeBytes) {
 				FormatBytes(info->stor[i].freeBytes, ru, fs, 64);
 				FormatBytes(info->stor[i].capacityBytes, ru, cs, 64);
-				swprintf_s(line, ru ? L"%s: %s свободно / %s\r\n" : L"%s: %s free / %s\r\n",
-					info->stor[i].name, fs, cs);
+				if (kind && realFs)
+					swprintf_s(line, ru ? L"%s: %s свободно / %s (%s, %s)\r\n" : L"%s: %s free / %s (%s, %s)\r\n",
+						info->stor[i].name, fs, cs, kind, info->stor[i].fs);
+				else if (kind)
+					swprintf_s(line, ru ? L"%s: %s свободно / %s (%s)\r\n" : L"%s: %s free / %s (%s)\r\n",
+						info->stor[i].name, fs, cs, kind);
+				else if (realFs)
+					swprintf_s(line, ru ? L"%s: %s свободно / %s (%s)\r\n" : L"%s: %s free / %s (%s)\r\n",
+						info->stor[i].name, fs, cs, info->stor[i].fs);
+				else
+					swprintf_s(line, ru ? L"%s: %s свободно / %s\r\n" : L"%s: %s free / %s\r\n",
+						info->stor[i].name, fs, cs);
 			} else
 				swprintf_s(line, L"%s\r\n", info->stor[i].name);
 			wcslcat(out, line, outcch);

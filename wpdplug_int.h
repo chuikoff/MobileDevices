@@ -89,6 +89,7 @@ typedef struct {
 	WCHAR imei[64];
 	WCHAR imei2[64];
 	int battery;
+	int powerSource;     /* -1 unknown, 0 battery, 1 external */
 	int batteryHealth;   /* -1 = hide; maximum capacity % */
 	int batteryCycles;   /* -1 = hide */
 	ULONGLONG designCapacity; /* mAh raw, 0 = unset */
@@ -96,6 +97,8 @@ typedef struct {
 	int nstor;
 	struct {
 		WCHAR name[80];
+		WCHAR fs[40];
+		int kind; /* WPD_STORAGE_TYPE_*, 0 = unset */
 		ULONGLONG freeBytes;
 		ULONGLONG capacityBytes;
 	} stor[DEVICE_INFO_MAX_STOR];
